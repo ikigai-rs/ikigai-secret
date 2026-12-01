@@ -18,11 +18,22 @@
 //! Node's WASI with a preopened directory passed as `SCRATCH_DIR`; tempfile's `/tmp` is not
 //! reachable there, which is the only reason [`scratch`] reads it).
 
-use ikigai_core::{ArgRef, Capability, Error, Iri, Kernel, Request, Verb};
-use ikigai_resolve::Resolver;
+use ikigai_core::{ArgRef, Capability, Error, Iri, Kernel, Representation, Request, Verb};
 use ikigai_secret::{space_with_gate, Backend, FileBackend};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// `ikigai_resolve::Resolver::issue_as` for an in-process kernel, which is `Kernel::issue` under the
+/// caller's capability, blocked on. Rewritten through the kernel in the core 0.5 cascade (ledger
+/// #4638): ikigai-resolve's release on ikigai-core 0.5 is not published yet, and an older resolve
+/// would put a second core in the test build. The cache status it also answered was never read here.
+fn issue_as(
+    kernel: &Kernel,
+    request: Request,
+    cap: &Capability,
+) -> ikigai_core::Result<Representation> {
+    futures::executor::block_on(kernel.issue(request, cap))
+}
 
 /// A scratch directory for one test: `$SCRATCH_DIR/<tag>` when set (a WASI run, where the
 /// harness preopens it), else a fresh tempdir held by the guard.
@@ -96,14 +107,14 @@ fn b1_a_read_grant_for_one_name_does_not_read_another_secret() {
     let kernel = kernel_over(backend);
 
     // The caller holds ONLY the read scope for `team:db`, a name nothing was stored under.
-    let got = Resolver::issue_as(
+    let got = issue_as(
         &kernel,
         source("team:db"),
         &scoped(&["urn:cap:secret:read:team:db"]),
     );
     match got {
         Err(Error::NotFound(_)) => {}
-        Ok((repr, _)) => panic!(
+        Ok(repr) => panic!(
             "read of `team:db` returned the secret stored under `team_db`: {:?}",
             String::from_utf8_lossy(&repr.bytes)
         ),
@@ -118,7 +129,7 @@ fn b1_a_write_grant_for_one_name_does_not_overwrite_another_secret() {
     backend.set("team_db", b"victim-password").unwrap();
     let kernel = kernel_over(backend.clone());
 
-    Resolver::issue_as(
+    issue_as(
         &kernel,
         sink("team:db", b"attacker-value"),
         &scoped(&["urn:cap:secret:write:team:db"]),
@@ -142,7 +153,7 @@ fn b1_non_ascii_names_of_equal_length_are_distinct_secrets() {
     let backend = Arc::new(FileBackend::new(&dir));
     backend.set("шифр", b"victim-cipher-key").unwrap();
     let kernel = kernel_over(backend);
-    let got = Resolver::issue_as(
+    let got = issue_as(
         &kernel,
         source("ключ"),
         &scoped(&["urn:cap:secret:read:ключ"]),
@@ -150,7 +161,7 @@ fn b1_non_ascii_names_of_equal_length_are_distinct_secrets() {
     assert!(
         matches!(got, Err(Error::NotFound(_))),
         "a grant for `ключ` read the secret `шифр`: {:?}",
-        got.map(|(r, _)| String::from_utf8_lossy(&r.bytes).into_owned())
+        got.map(|r| String::from_utf8_lossy(&r.bytes).into_owned())
     );
 }
 
@@ -164,7 +175,7 @@ fn b1_names_differing_only_in_case_are_distinct_secrets() {
     let backend = Arc::new(FileBackend::new(&dir));
     backend.set("api-key", b"victim-api-key").unwrap();
     let kernel = kernel_over(backend.clone());
-    let got = Resolver::issue_as(
+    let got = issue_as(
         &kernel,
         source("API-KEY"),
         &scoped(&["urn:cap:secret:read:API-KEY"]),
@@ -172,7 +183,7 @@ fn b1_names_differing_only_in_case_are_distinct_secrets() {
     assert!(
         matches!(got, Err(Error::NotFound(_))),
         "a grant for `API-KEY` read the secret `api-key`: {:?}",
-        got.map(|(r, _)| String::from_utf8_lossy(&r.bytes).into_owned())
+        got.map(|r| String::from_utf8_lossy(&r.bytes).into_owned())
     );
 
     for (name, value) in [("Api-Key", "b"), ("API-KEY", "c"), ("ApI-kEy", "d")] {
@@ -443,7 +454,7 @@ fn b3_inner_a_failed_sink_under_a_file_size_limit() {
     let kernel = kernel_over(backend.clone());
     let big = vec![b'n'; 8192];
 
-    let out = Resolver::issue_as(
+    let out = issue_as(
         &kernel,
         sink("api-token", &big),
         &scoped(&["urn:cap:secret:write:api-token"]),
@@ -500,7 +511,7 @@ fn b4_generate_does_not_overwrite_a_secret_the_caller_cannot_write() {
     let backend = Arc::new(FileBackend::new(&dir));
     backend.set("zoom-client-secret", b"victim").unwrap();
     let kernel = kernel_over(backend.clone());
-    let out = Resolver::issue_as(
+    let out = issue_as(
         &kernel,
         generate("zoom-client-secret", "age"),
         &scoped(&["urn:cap:secret:generate"]),
@@ -524,7 +535,7 @@ fn b4_generate_needs_write_authority_over_both_halves() {
     let backend = Arc::new(FileBackend::new(&dir));
     backend.set("alice.enc.pub", b"victim-recipient").unwrap();
     let kernel = kernel_over(backend.clone());
-    let out = Resolver::issue_as(
+    let out = issue_as(
         &kernel,
         generate("alice.enc", "age"),
         &scoped(&["urn:cap:secret:generate", "urn:cap:secret:write:alice.enc"]),
@@ -546,7 +557,7 @@ fn b4_generate_needs_write_authority_over_both_halves() {
     );
 
     // With both, it mints.
-    let (repr, _) = Resolver::issue_as(
+    let repr = issue_as(
         &kernel,
         generate("bob.enc", "age"),
         &scoped(&[
@@ -573,7 +584,7 @@ fn b4_generate_refuses_a_name_that_already_holds_a_secret() {
     backend.set("carol.sign.pub", b"victim-public").unwrap();
     let kernel = kernel_over(backend.clone());
     for into in ["brian.sign", "carol.sign"] {
-        let err = Resolver::issue_as(&kernel, generate(into, "ed25519"), &Capability::root())
+        let err = issue_as(&kernel, generate(into, "ed25519"), &Capability::root())
             .expect_err("an existing name is refused");
         assert!(
             matches!(&err, Error::InvalidArgument { name, .. } if name == "into"),
@@ -599,7 +610,7 @@ fn b4_generate_never_stores_under_a_reserved_name() {
     let backend = Arc::new(FileBackend::new(&dir));
     let kernel = kernel_over(backend.clone());
     for reserved in ["unlock", "generate"] {
-        let err = Resolver::issue_as(&kernel, generate(reserved, "ed25519"), &Capability::root())
+        let err = issue_as(&kernel, generate(reserved, "ed25519"), &Capability::root())
             .expect_err("a reserved name is refused");
         assert!(
             matches!(&err, Error::InvalidArgument { name, .. } if name == "into"),
@@ -626,13 +637,13 @@ fn s3_the_write_face_stores_any_bytes() {
     backend.set("blob", &[0x00, 0xff, 0x01]).unwrap();
     let kernel = kernel_over(backend.clone());
     let binary = [0xff, 0x00, 0x80, 0xfe, b'\n'];
-    Resolver::issue_as(
+    issue_as(
         &kernel,
         sink("blob", &binary),
         &scoped(&["urn:cap:secret:write:blob"]),
     )
     .expect("a non-UTF-8 value is stored");
-    let (repr, _) = Resolver::issue_as(
+    let repr = issue_as(
         &kernel,
         source("blob"),
         &scoped(&["urn:cap:secret:read:blob"]),

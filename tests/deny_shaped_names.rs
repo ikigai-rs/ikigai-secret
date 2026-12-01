@@ -13,10 +13,21 @@
 //! fresh (core 0.1.86) the same call answered `Denied("writing `-x` requires
 //! `urn:cap:secret:write:-x`")`.
 
-use ikigai_core::{ArgRef, Capability, Error, Iri, Kernel, Request, Result, Verb};
-use ikigai_resolve::Resolver;
+use ikigai_core::{ArgRef, Capability, Error, Iri, Kernel, Representation, Request, Result, Verb};
 use ikigai_secret::{space_with_gate, Backend, FileBackend};
 use std::sync::{Arc, Mutex};
+
+/// `ikigai_resolve::Resolver::issue_as` for an in-process kernel, which is `Kernel::issue` under the
+/// caller's capability, blocked on. Rewritten through the kernel in the core 0.5 cascade (ledger
+/// #4638): ikigai-resolve's release on ikigai-core 0.5 is not published yet, and an older resolve
+/// would put a second core in the test build. The cache status it also answered was never read here.
+fn issue_as(
+    kernel: &Kernel,
+    request: Request,
+    cap: &Capability,
+) -> ikigai_core::Result<Representation> {
+    futures::executor::block_on(kernel.issue(request, cap))
+}
 
 /// A backend that records every call and holds nothing: a refusal must never reach it.
 #[derive(Default)]
@@ -118,7 +129,7 @@ fn the_read_face_refuses_a_name_beginning_with_dash() {
         ),
         ("root", Capability::root()),
     ] {
-        let err = Resolver::issue_as(&kernel, source("-x"), &cap)
+        let err = issue_as(&kernel, source("-x"), &cap)
             .expect_err("a name beginning with `-` is refused");
         assert_refused(&err, "name", what);
     }
@@ -137,7 +148,7 @@ fn the_write_face_refuses_a_name_beginning_with_dash() {
         ),
         ("root", Capability::root()),
     ] {
-        let err = Resolver::issue_as(&kernel, sink("-x", b"value"), &cap)
+        let err = issue_as(&kernel, sink("-x", b"value"), &cap)
             .expect_err("a name beginning with `-` is refused");
         assert_refused(&err, "name", what);
     }
@@ -168,7 +179,7 @@ fn exists_and_delete_refuse_a_name_beginning_with_dash() {
             ("another name's grant", scoped(&[other])),
             ("root", Capability::root()),
         ] {
-            let err = Resolver::issue_as(&kernel, Request::new(verb, iri()), &cap)
+            let err = issue_as(&kernel, Request::new(verb, iri()), &cap)
                 .expect_err("a name beginning with `-` is refused");
             assert_refused(&err, "name", &format!("{verb:?} under {what}"));
         }
@@ -181,7 +192,7 @@ fn exists_and_delete_refuse_a_name_beginning_with_dash() {
 fn a_dash_inside_a_name_is_still_a_name() {
     let backend = Arc::new(Recording::default());
     let kernel = kernel_over(backend.clone());
-    Resolver::issue_as(
+    issue_as(
         &kernel,
         sink("api-key", b"v"),
         &scoped(&["urn:cap:secret:write:api-key"]),
@@ -198,7 +209,7 @@ fn generate_refuses_into_beginning_with_dash() {
     let backend = Arc::new(Recording::default());
     let kernel = kernel_over(backend.clone());
     let cap = scoped(&["urn:cap:secret:generate", "urn:cap:secret:write:-k"]);
-    let err = Resolver::issue_as(&kernel, generate("-k"), &cap)
+    let err = issue_as(&kernel, generate("-k"), &cap)
         .expect_err("an `into` beginning with `-` is refused");
     assert_refused(&err, "into", "generate");
     assert!(backend.calls().is_empty(), "{:?}", backend.calls());
@@ -210,7 +221,7 @@ fn generate_refuses_into_beginning_with_dash() {
 fn generate_refuses_into_beginning_with_dash_even_for_root() {
     let backend = Arc::new(Recording::default());
     let kernel = kernel_over(backend.clone());
-    let err = Resolver::issue_as(&kernel, generate("-k"), &Capability::root())
+    let err = issue_as(&kernel, generate("-k"), &Capability::root())
         .expect_err("an `into` beginning with `-` is refused");
     assert_refused(&err, "into", "generate as root");
     assert!(backend.calls().is_empty(), "{:?}", backend.calls());

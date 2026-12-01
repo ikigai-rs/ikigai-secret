@@ -18,11 +18,22 @@
 //!
 //! No assertion message here prints a secret's bytes, even a throwaway one.
 
-use ikigai_core::{ArgRef, Capability, Error, Iri, Kernel, Request, Verb};
-use ikigai_resolve::Resolver;
+use ikigai_core::{ArgRef, Capability, Error, Iri, Kernel, Representation, Request, Verb};
 use ikigai_secret::{space_with_gate, Backend, FileBackend};
 use std::path::Path;
 use std::sync::{Arc, Barrier, Mutex};
+
+/// `ikigai_resolve::Resolver::issue_as` for an in-process kernel, which is `Kernel::issue` under the
+/// caller's capability, blocked on. Rewritten through the kernel in the core 0.5 cascade (ledger
+/// #4638): ikigai-resolve's release on ikigai-core 0.5 is not published yet, and an older resolve
+/// would put a second core in the test build. The cache status it also answered was never read here.
+fn issue_as(
+    kernel: &Kernel,
+    request: Request,
+    cap: &Capability,
+) -> ikigai_core::Result<Representation> {
+    futures::executor::block_on(kernel.issue(request, cap))
+}
 
 fn kernel_over(backend: Arc<dyn Backend>) -> Kernel {
     let present = |_: &str| -> ikigai_core::Result<()> { Ok(()) };
@@ -97,7 +108,7 @@ fn generate_never_replaces_a_secret_stored_after_its_check() {
         }))),
     });
     let kernel = kernel_over(backend.clone());
-    let out = Resolver::issue_as(&kernel, generate("deploy"), &Capability::root());
+    let out = issue_as(&kernel, generate("deploy"), &Capability::root());
     let kept = backend.inner.get("deploy").unwrap().as_deref() == Some(&b"stored-meanwhile"[..]);
     assert!(
         kept,
@@ -161,8 +172,8 @@ fn two_generates_racing_for_one_name_mint_once_and_the_pair_matches() {
         .map(|_| {
             let kernel = Arc::clone(&kernel);
             std::thread::spawn(move || {
-                Resolver::issue_as(&kernel, generate("relay"), &Capability::root())
-                    .map(|(repr, _)| String::from_utf8(repr.bytes).unwrap())
+                issue_as(&kernel, generate("relay"), &Capability::root())
+                    .map(|repr| String::from_utf8(repr.bytes).unwrap())
             })
         })
         .collect();
