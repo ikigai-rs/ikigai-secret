@@ -2,10 +2,11 @@
 name = "ikigai-secret-fnox"
 version = "0.2.0"
 edition = "2021"
-# fnox-core 1.50.0 declares rust-version 1.91.1 (it is edition 2024), so nothing older can build
-# this crate. CI's msrv job reads the highest rust-version in the workspace and runs clippy and
-# the tests on it, for ikigai-secret too.
-rust-version = "1.91.1"
+# fnox-core 1.51.0 (2026-11-30) declares rust-version 1.95, and `fnox-core = "1.50.0"` below admits
+# it, so a fresh resolve cannot build this crate on anything older (1.50.0 declared 1.91.1). CI's
+# msrv job reads the highest rust-version in the workspace and runs clippy and the tests on it,
+# for ikigai-secret too.
+rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 description = "A read-only fnox store for ikigai-secret: secrets read through fnox's library from one fnox configuration file, names mapped one to one, never interactive. A host-role connector."
 authors = ["Brian Sletten <brian.sletten@gmail.com>"]
