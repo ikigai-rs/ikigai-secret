@@ -1345,9 +1345,20 @@ impl Backend for SecureEnclaveBackend {
 mod tests {
     use super::*;
     use crate::file::{file_name, modes, store_dir_from};
-    use ikigai_core::{Capability, Request, Verb};
-    use ikigai_resolve::Resolver;
+    use ikigai_core::{Capability, Kernel, Request, Verb};
     use std::path::PathBuf;
+
+    /// `ikigai_resolve::Resolver::issue_as` for an in-process kernel, which is `Kernel::issue` under the
+    /// caller's capability, blocked on. Rewritten through the kernel in the core 0.5 cascade (ledger
+    /// #4638): ikigai-resolve's release on ikigai-core 0.5 is not published yet, and an older resolve
+    /// would put a second core in the test build. The cache status it also answered was never read here.
+    fn issue_as(
+        kernel: &Kernel,
+        request: Request,
+        cap: &Capability,
+    ) -> ikigai_core::Result<Representation> {
+        futures::executor::block_on(kernel.issue(request, cap))
+    }
 
     /// The new-install probe, every branch, with the Keychain injected (it cannot run here).
     #[test]
@@ -1638,7 +1649,7 @@ mod tests {
         };
         // Without the read scope: denied.
         assert!(
-            Resolver::issue_as(
+            issue_as(
                 &kernel,
                 req(),
                 &Capability::scoped(["urn:cap:secret:read:other"])
@@ -1647,7 +1658,7 @@ mod tests {
             "a cap for another secret can't read this one"
         );
         // With the scope: the bytes come back.
-        let (repr, _) = Resolver::issue_as(
+        let repr = issue_as(
             &kernel,
             req(),
             &Capability::scoped(["urn:cap:secret:read:api-key"]),
@@ -1675,7 +1686,7 @@ mod tests {
         };
         // A read cap (or a cap for another name) can't write — and nothing is stored.
         assert!(
-            Resolver::issue_as(
+            issue_as(
                 &kernel,
                 req("new"),
                 &Capability::scoped(["urn:cap:secret:read:zoom-client-secret"])
@@ -1689,7 +1700,7 @@ mod tests {
             "a denied write changes nothing"
         );
         // With the write scope: stored, replacing the old value.
-        Resolver::issue_as(
+        issue_as(
             &kernel,
             req("csec-xyz"),
             &Capability::scoped(["urn:cap:secret:write:zoom-client-secret"]),
@@ -1724,7 +1735,7 @@ mod tests {
             Verb::Source,
             ikigai_core::Iri::parse("urn:secret:unlock").unwrap(),
         );
-        let err = Resolver::issue_as(&kernel, req, &Capability::scoped(Vec::<String>::new()))
+        let err = issue_as(&kernel, req, &Capability::scoped(Vec::<String>::new()))
             .expect_err("unlock without `urn:cap:secret:unlock` is denied");
         assert!(matches!(err, Error::Denied(_)), "typed: {err:?}");
     }
@@ -1754,7 +1765,7 @@ mod tests {
                 "urn:cap:secret:write:api-key",
             ],
         ] {
-            let err = Resolver::issue_as(&kernel, req(), &Capability::scoped(scopes.clone()))
+            let err = issue_as(&kernel, req(), &Capability::scoped(scopes.clone()))
                 .expect_err("delete without `urn:cap:secret:delete:api-key` is denied");
             assert!(
                 matches!(err, Error::Denied(_)),
@@ -1839,7 +1850,7 @@ mod tests {
 
         // No cap → denied. The cap check runs before keygen and the presence gate, so this
         // is denied WITHOUT asking the gate.
-        let err = Resolver::issue_as(
+        let err = issue_as(
             &kernel,
             generate_req("nope"),
             &Capability::scoped(Vec::<String>::new()),
@@ -1870,7 +1881,7 @@ mod tests {
         backend.set("app-signer.pub", spki_pem.as_bytes()).unwrap();
         let kernel = ikigai_core::Kernel::new(Arc::new(space(backend.clone())));
 
-        let (repr, _) = Resolver::issue_as(
+        let repr = issue_as(
             &kernel,
             Request::new(
                 Verb::Source,
@@ -1901,7 +1912,7 @@ mod tests {
         let kernel =
             ikigai_core::Kernel::new(Arc::new(space_with_gate(backend.clone(), present())));
 
-        let (repr, _) = Resolver::issue_as(
+        let repr = issue_as(
             &kernel,
             generate_req("signing-key"),
             &Capability::scoped([
@@ -2139,7 +2150,7 @@ mod tests {
         let backend = Arc::new(PublicHalfFails(FileBackend::new(dir.path())));
         let kernel =
             ikigai_core::Kernel::new(Arc::new(space_with_gate(backend.clone(), present())));
-        let err = Resolver::issue_as(&kernel, generate_req("half"), &Capability::root())
+        let err = issue_as(&kernel, generate_req("half"), &Capability::root())
             .expect_err("the public half cannot be written");
         assert!(err.to_string().contains("stored nothing"), "{err}");
         assert!(

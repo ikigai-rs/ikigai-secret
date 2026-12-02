@@ -439,6 +439,23 @@ endpoint; before, one keyed by `secret` was silently ignored. The conformance su
   is a Touch ID prompt per delete, so a host deleting unattended injects its own gate through
   `space_with_gate`. A refused-by-capability delete never asks.
 
+## 0.6.0
+
+Moved to ikigai-core 0.5.7 (the core 0.5 cascade, ledger #4638; 0.5.7 turns clean reuse on by
+default). Core's types are in this crate's API, so the release is a minor bump; nothing a caller
+reads or is refused changes. The one behavior change in core 0.5, `Invocation::time_left`
+measuring operational time, does not reach this crate: it never calls it.
+
+- `ikigai-core` `"0.4.1"` → `"0.5.7"`, and `ikigai-encrypt` `"0.5.0"` → `"0.6.0"`, its release on
+  core 0.5 (still `default-features = false`, so it links no core here).
+- Dev-dependencies: `ikigai-conformance` `"0.15.0"` → `"0.16.0"`, its release on core 0.5.
+  `ikigai-resolve` is gone: its release on core 0.5 is not published yet, so the tests that drove
+  the kernel through `Resolver::issue_as` now call `Kernel::issue` under the same capability, which
+  is what that method did for an in-process kernel (`src/lib.rs`'s tests, `tests/audit_854.rs`,
+  `tests/audit_3499.rs`, `tests/deny_shaped_names.rs`).
+- `ikigai-secret-fnox` 0.1.0 → 0.2.0, on ikigai-core 0.5.7 and ikigai-secret 0.6.0. Its API is
+  unchanged.
+
 ## 0.5.4
 
 The fnox read store (ledger #4489), the next step of configurable secret storage (epic ledger
