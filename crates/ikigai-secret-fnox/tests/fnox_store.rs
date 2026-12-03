@@ -11,7 +11,8 @@
 //! [providers.other]   type = "age", key_file = "<dir>/id.txt"      # values sealed to another key
 //!
 //! [secrets]
-//! ZOOM_SECRET   sealed to id.txt            PLAIN_TOKEN  plain
+//! ZOOM_SECRET   sealed (hybrid) to id.txt   PLAIN_TOKEN  plain
+//! OLD_X25519    sealed (X25519) to id.txt, whose file holds both identities
 //! LOCKED        sealed, opened by locked.age WRONG_KEY   sealed to a key nobody here holds
 //! EMPTY         declared, no value, if_missing = "ignore"
 //! zoom_2Eclient_2Dsecret  plain (the `escaped` key of `zoom.client-secret`)
@@ -55,7 +56,7 @@ struct Fixture {
 }
 
 /// An age value as fnox's `age` provider reads it: the binary age file, base64.
-fn sealed(recipient: &age::x25519::Recipient, value: &str) -> String {
+fn sealed(recipient: &impl age::Recipient, value: &str) -> String {
     let bytes = age::encrypt(recipient, value.as_bytes()).unwrap();
     base64(&bytes)
 }
@@ -85,15 +86,25 @@ fn base64(bytes: &[u8]) -> String {
 impl Fixture {
     fn new() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
-        let identity = age::x25519::Identity::generate();
+        // Write hybrid, read everything (ledger #4703): the identity file holds a post-quantum
+        // hybrid identity (`AGE-SECRET-KEY-PQ-1…`, what is sealed from now on) and an X25519 one
+        // (what an older value was sealed to), as one age identity file may. ZOOM_SECRET is
+        // sealed hybrid and OLD_X25519 to X25519, so both kinds are read through fnox-core 1.52.0.
+        let identity = age::pq::Identity::generate();
         let recipient = identity.to_public();
-        let text = format!("{}\n", identity.to_string().expose_secret());
+        #[allow(deprecated)] // the X25519 key stands for one an older release minted
+        let classical = age::x25519::Identity::generate();
+        let text = format!(
+            "{}\n{}\n",
+            identity.to_string().expose_secret(),
+            classical.to_string().expose_secret()
+        );
         std::fs::write(dir.path().join("id.txt"), &text).unwrap();
         // The same identity, protected by a passphrase: opening it needs a terminal.
         let passphrase = age::scrypt::Recipient::new("correct horse".to_owned().into());
         let locked = age::encrypt(&passphrase, text.as_bytes()).unwrap();
         std::fs::write(dir.path().join("locked.age"), locked).unwrap();
-        let stranger = age::x25519::Identity::generate().to_public();
+        let stranger = age::pq::Identity::generate().to_public();
         let id = dir.path().join("id.txt");
         let lock = dir.path().join("locked.age");
         let toml = format!(
@@ -118,6 +129,7 @@ key_file = "{id}"
 
 [secrets]
 ZOOM_SECRET = {{ provider = "sealed", value = "{zoom}" }}
+OLD_X25519 = {{ provider = "sealed", value = "{old}" }}
 PLAIN_TOKEN = {{ provider = "plain", value = "plain-value" }}
 LOCKED = {{ provider = "locked", value = "{locked}" }}
 WRONG_KEY = {{ provider = "other", value = "{wrong}" }}
@@ -131,6 +143,7 @@ PROD_ONLY = {{ provider = "plain", value = "prod-value" }}
             lock = lock.display(),
             zoom = sealed(&recipient, "zoom-sealed-value"),
             locked = sealed(&recipient, "locked-value"),
+            old = sealed(&classical.to_public(), "x25519-sealed-value"),
             wrong = sealed(&stranger, "never-read"),
         );
         let mut file = std::fs::File::create(dir.path().join("fnox.toml")).unwrap();
@@ -158,7 +171,7 @@ PROD_ONLY = {{ provider = "plain", value = "prod-value" }}
             "[store.team.map]\n\"zoom.client-secret\" = \"ZOOM_SECRET\"\n\
              \"plain.token\" = \"PLAIN_TOKEN\"\n\"locked\" = \"LOCKED\"\n\
              \"wrong\" = \"WRONG_KEY\"\n\"empty\" = \"EMPTY\"\n\"undeclared\" = \"NOT_DECLARED\"\n\
-             \"prod\" = \"PROD_ONLY\"\n",
+             \"prod\" = \"PROD_ONLY\"\n\"old\" = \"OLD_X25519\"\n",
         );
         FnoxStore::open(&config.stores()[0]).unwrap()
     }
@@ -191,6 +204,8 @@ fn a_mapped_name_reads_its_key_and_absence_is_not_found() {
     );
     assert_eq!(read(&store, "plain.token").as_deref(), Some("plain-value"));
     assert!(store.exists("plain.token").unwrap());
+    // Hybrid above, X25519 here: a value an older key sealed still reads (ledger #4703).
+    assert_eq!(read(&store, "old").as_deref(), Some("x25519-sealed-value"));
     // A key fnox does not declare (SecretNotFound), a declared key with no value (Ok(None)) and a
     // name the table does not list are all absent.
     assert_eq!(read(&store, "undeclared"), None);

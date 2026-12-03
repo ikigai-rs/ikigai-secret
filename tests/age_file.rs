@@ -691,3 +691,337 @@ fn a_new_install_gets_age_file_and_keeps_it_on_the_next_start() {
         assert_eq!(found_install(Some(&home)).unwrap(), Found::AgeFile);
     }
 }
+
+// =====================================================================================
+// Post-quantum hybrid (ledger #4703): write hybrid, read everything.
+// =====================================================================================
+
+/// Every older release, by the version its fixture directory is named for, and whether its store
+/// was plaintext (`file`, up to 0.5.2) or sealed to X25519 (`age-file`, from 0.5.3).
+/// `tests/fixtures/generate.sh` wrote each `tests/fixtures/<version>/` with that tag's own code;
+/// `tests/fixtures/README.md` says how.
+const OLDER_RELEASES: [(&str, Shape); 9] = [
+    ("v0.2.0", Shape::Plaintext),
+    ("v0.3.0", Shape::Plaintext),
+    ("v0.4.0", Shape::Plaintext),
+    ("v0.5.0", Shape::Plaintext),
+    ("v0.5.1", Shape::Plaintext),
+    ("v0.5.2", Shape::Plaintext),
+    ("v0.5.3", Shape::X25519),
+    ("v0.5.4", Shape::X25519),
+    ("v0.6.0", Shape::X25519),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    Plaintext,
+    X25519,
+}
+
+/// What every fixture holds, by secret name. `owner.enc` is an X25519 identity that release's
+/// `urn:secret:generate type=age` minted, and `owner.enc.pub` its recipient; they are checked
+/// apart (fresh keys per fixture).
+const FIXTURE_ITEMS: [(&str, &[u8]); 3] = [
+    ("api.token", b"tok-1234"),
+    ("team:db", b"postgres://u:p@db/x"),
+    ("bin", b"\x00\x01\xff\xfe binary"),
+];
+const FIXTURE_FILES: [&str; 5] = [
+    "api.token",
+    "bin",
+    "owner.enc",
+    "owner.enc.pub",
+    "team%3adb",
+];
+
+/// The fixture `version` wrote, copied to `<dir>/secrets` with the modes the store requires (git
+/// keeps no modes). Returns the store identity's text for an age-file fixture.
+fn store_as_written_by(version: &str, dir: &Path) -> Option<String> {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(version);
+    let store = dir.join("secrets");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for entry in std::fs::read_dir(fixture.join("store")).unwrap() {
+        let entry = entry.unwrap();
+        let target = store.join(entry.file_name());
+        std::fs::copy(entry.path(), &target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::read_to_string(fixture.join("identity.txt")).ok()
+}
+
+fn store_as_0_6_0_wrote_it(dir: &Path) -> String {
+    store_as_written_by("v0.6.0", dir).unwrap()
+}
+
+fn is_hybrid(dir: &Path, file: &str) -> bool {
+    ikigai_secret::is_hybrid_sealed(&std::fs::read(dir.join("secrets").join(file)).unwrap())
+}
+
+/// Every item reads as `version` wrote it, and its `generate type=age` key still parses with this
+/// release's age and still matches its stored recipient.
+fn reads_as_written(backend: &dyn Backend, version: &str) {
+    for (name, bytes) in FIXTURE_ITEMS {
+        assert_eq!(
+            backend.get(name).unwrap().unwrap(),
+            bytes,
+            "{version} {name}"
+        );
+    }
+    let identity = backend.get("owner.enc").unwrap().unwrap();
+    let identity = std::str::from_utf8(&identity).unwrap();
+    assert!(identity.starts_with("AGE-SECRET-KEY-1"), "{version}");
+    let parsed = ikigai_encrypt::age::parse_identities(identity).unwrap();
+    let recipient = backend.get("owner.enc.pub").unwrap().unwrap();
+    assert_eq!(
+        parsed[0].to_public().to_string().as_bytes(),
+        &recipient[..],
+        "{version}"
+    );
+}
+
+#[test]
+fn every_older_releases_store_opens_and_is_carried_to_hybrid_once() {
+    for (version, shape) in OLDER_RELEASES {
+        let root = tempfile::tempdir().unwrap();
+        let old_text = store_as_written_by(version, root.path());
+        let dir = root.path().join("secrets");
+        // The step from each older shape to hybrid keys: a plaintext store gets a new install's
+        // hybrid identity (the move to age-file), an X25519 store gets one added beside its own.
+        let new_text = match (shape, &old_text) {
+            (Shape::Plaintext, None) => {
+                // The older release's own store still reads it, unchanged.
+                reads_as_written(&FileBackend::new(&dir), version);
+                X25519Keys::new_identity_text()
+            }
+            (Shape::X25519, Some(old_text)) => {
+                let old = Arc::new(X25519Keys::new(old_text, &[]).unwrap());
+                assert!(!old.seals_hybrid(), "{version}");
+                reads_as_written(&AgeFileBackend::new(&dir, old), version);
+                X25519Keys::with_hybrid_identity(old_text).unwrap().unwrap()
+            }
+            other => panic!("{version}: the fixture does not match its shape: {other:?}"),
+        };
+        assert!(FIXTURE_FILES.iter().all(|f| !is_hybrid(root.path(), f)));
+        let keys = Arc::new(X25519Keys::new(&new_text, &[]).unwrap());
+        assert!(keys.seals_hybrid(), "{version}");
+        let backend = AgeFileBackend::new(&dir, keys);
+        // Hybrid keys read everything the older release wrote, before any rewrite.
+        reads_as_written(&backend, version);
+
+        let report = backend.reencrypt(&|_| true).unwrap();
+        let carried = match shape {
+            Shape::Plaintext => report.encrypted,
+            Shape::X25519 => report.resealed,
+        };
+        assert_eq!((carried, report.left), (5, 0), "{version}: {report}");
+        assert!(report.backup.is_some(), "{version}");
+        assert!(
+            FIXTURE_FILES.iter().all(|f| is_hybrid(root.path(), f)),
+            "{version}"
+        );
+        reads_as_written(&backend, version);
+        // Idempotent: a second run rewrites nothing and makes no backup.
+        let again = backend.reencrypt(&|_| true).unwrap();
+        assert_eq!(
+            (again.encrypted, again.resealed, again.already, again.left),
+            (0, 0, 5, 0),
+            "{version}: {again}"
+        );
+        assert!(again.backup.is_none(), "{version}");
+    }
+}
+
+#[test]
+fn a_new_install_identity_is_hybrid_and_seals_hybrid() {
+    let text = X25519Keys::new_identity_text();
+    assert!(text.contains("AGE-SECRET-KEY-PQ-1"), "a hybrid identity");
+    assert!(X25519Keys::with_hybrid_identity(&text).unwrap().is_none());
+    let keys = X25519Keys::new(&text, &[]).unwrap();
+    assert!(keys.seals_hybrid());
+    let sealed = keys.seal(b"hunter2").unwrap();
+    assert!(ikigai_secret::is_hybrid_sealed(&sealed));
+    assert_eq!(keys.open(&sealed).unwrap(), b"hunter2");
+    // Two installs, two identities.
+    assert_ne!(text, X25519Keys::new_identity_text());
+}
+
+#[test]
+fn a_0_6_0_store_opens_and_reencrypt_reseals_it_hybrid_once() {
+    let root = tempfile::tempdir().unwrap();
+    let old_text = store_as_0_6_0_wrote_it(root.path());
+    let dir = root.path().join("secrets");
+
+    // The old identity alone keeps opening it, and seals X25519 as before.
+    let old = Arc::new(X25519Keys::new(&old_text, &[]).unwrap());
+    assert!(!old.seals_hybrid());
+    let backend = AgeFileBackend::new(&dir, old.clone());
+    assert_eq!(backend.get("api.token").unwrap().unwrap(), b"tok-1234");
+
+    // The upgrade step: add a hybrid identity, keep the X25519 one; idempotent.
+    let new_text = X25519Keys::with_hybrid_identity(&old_text)
+        .unwrap()
+        .unwrap();
+    assert!(new_text.starts_with(&old_text));
+    assert!(X25519Keys::with_hybrid_identity(&new_text)
+        .unwrap()
+        .is_none());
+    let new = Arc::new(X25519Keys::new(&new_text, &[]).unwrap());
+    assert!(new.seals_hybrid());
+    let backend = AgeFileBackend::new(&dir, new.clone());
+    assert_eq!(
+        backend.get("team:db").unwrap().unwrap(),
+        b"postgres://u:p@db/x"
+    );
+    assert!(FIXTURE_FILES.iter().all(|f| !is_hybrid(root.path(), f)));
+
+    // Reencrypt re-seals every one, with a backup, and a second run changes nothing.
+    let report = backend.reencrypt(&|_| true).unwrap();
+    assert_eq!((report.resealed, report.left), (5, 0), "{report}");
+    assert!(report.backup.is_some());
+    assert!(FIXTURE_FILES.iter().all(|f| is_hybrid(root.path(), f)));
+    let again = backend.reencrypt(&|_| true).unwrap();
+    assert_eq!((again.resealed, again.already, again.left), (0, 5, 0));
+    assert!(again.backup.is_none());
+    assert_eq!(
+        backend.get("bin").unwrap().unwrap(),
+        b"\x00\x01\xff\xfe binary"
+    );
+
+    // A new write is hybrid.
+    backend.set("fresh", b"new").unwrap();
+    assert!(is_hybrid(root.path(), "fresh"));
+}
+
+/// A hybrid-sealing key set whose seal fails after `budget` items.
+struct HybridFailAfter {
+    inner: Arc<X25519Keys>,
+    budget: usize,
+    sealed: AtomicUsize,
+}
+
+impl AgeKeys for HybridFailAfter {
+    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, AgeError> {
+        if self.sealed.fetch_add(1, Ordering::SeqCst) >= self.budget {
+            return Err(AgeError::Failed("the test stopped sealing here".into()));
+        }
+        self.inner.seal(plaintext)
+    }
+    fn open(&self, ciphertext: &[u8]) -> Result<Vec<u8>, AgeError> {
+        self.inner.open(ciphertext)
+    }
+    fn seals_hybrid(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_crash_mid_hybrid_reseal_leaves_every_item_readable_and_a_rerun_finishes() {
+    let root = tempfile::tempdir().unwrap();
+    let old_text = store_as_0_6_0_wrote_it(root.path());
+    let dir = root.path().join("secrets");
+    // A killed process can leave its temporary file behind.
+    std::fs::write(dir.join(".tmp-00000000deadbeef"), b"half").unwrap();
+    let new_text = X25519Keys::with_hybrid_identity(&old_text)
+        .unwrap()
+        .unwrap();
+    let new = Arc::new(X25519Keys::new(&new_text, &[]).unwrap());
+
+    let failing = Arc::new(HybridFailAfter {
+        inner: new.clone(),
+        budget: 1,
+        sealed: AtomicUsize::new(0),
+    });
+    let report = AgeFileBackend::new(&dir, failing)
+        .reencrypt(&|_| true)
+        .unwrap();
+    assert_eq!((report.resealed, report.left), (1, 4), "{report}");
+    // Some hybrid, some X25519, every one readable.
+    let backend = AgeFileBackend::new(&dir, new);
+    assert_eq!(backend.get("api.token").unwrap().unwrap(), b"tok-1234");
+    assert_eq!(
+        backend.get("team:db").unwrap().unwrap(),
+        b"postgres://u:p@db/x"
+    );
+    assert_eq!(
+        backend.get("bin").unwrap().unwrap(),
+        b"\x00\x01\xff\xfe binary"
+    );
+    // The rerun finishes only what is left.
+    let report = backend.reencrypt(&|_| true).unwrap();
+    assert_eq!(
+        (report.resealed, report.already, report.left),
+        (4, 1, 0),
+        "{report}"
+    );
+    assert!(FIXTURE_FILES.iter().all(|f| is_hybrid(root.path(), f)));
+}
+
+#[test]
+fn a_downgrade_then_a_re_upgrade_of_a_hybrid_store() {
+    let root = tempfile::tempdir().unwrap();
+    let old_text = store_as_0_6_0_wrote_it(root.path());
+    let dir = root.path().join("secrets");
+    let new_text = X25519Keys::with_hybrid_identity(&old_text)
+        .unwrap()
+        .unwrap();
+    let new = Arc::new(X25519Keys::new(&new_text, &[]).unwrap());
+    AgeFileBackend::new(&dir, new.clone())
+        .reencrypt(&|_| true)
+        .unwrap();
+
+    // The downgrade: the old release holds only the X25519 identity. It cannot open a hybrid
+    // file (its refusal is the sentence for a file sealed to no identity it holds), and what it
+    // writes is X25519.
+    let old = Arc::new(X25519Keys::new(&old_text, &[]).unwrap());
+    let downgraded = AgeFileBackend::new(&dir, old);
+    let refusal = downgraded.get("api.token").unwrap_err().to_string();
+    assert!(refusal.contains("no identity"), "{refusal}");
+    downgraded
+        .set("downgraded.only", b"written by the old release")
+        .unwrap();
+    assert!(!is_hybrid(root.path(), "downgraded.only"));
+
+    // The re-upgrade opens both and carries the old one across.
+    let upgraded = AgeFileBackend::new(&dir, new);
+    assert_eq!(upgraded.get("api.token").unwrap().unwrap(), b"tok-1234");
+    assert_eq!(
+        upgraded.get("downgraded.only").unwrap().unwrap(),
+        b"written by the old release"
+    );
+    let report = upgraded.reencrypt(&|_| true).unwrap();
+    assert_eq!(
+        (report.resealed, report.already, report.left),
+        (1, 5, 0),
+        "{report}"
+    );
+    assert!(is_hybrid(root.path(), "downgraded.only"));
+}
+
+#[test]
+fn a_set_of_recipients_switches_whole_and_a_mix_is_refused_with_what_to_do() {
+    let hybrid = Identity::generate_pq();
+    let classical = Identity::generate();
+    let text = identity_text(&hybrid);
+    let x_recipient = classical.to_public().to_string();
+    let pq_recipient = Identity::generate_pq().to_public().to_string();
+
+    // A hybrid identity with a hybrid recovery recipient: both open what is sealed.
+    let keys = X25519Keys::new(&text, &[pq_recipient]).unwrap();
+    assert!(keys.seals_hybrid());
+    // A classical recipient beside a hybrid identity: refused, naming the entry and the fix.
+    let err = X25519Keys::new(&text, &[x_recipient])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("entry 1") && err.contains("age1pq1"), "{err}");
+    // And the other way round.
+    let err = X25519Keys::new(
+        &identity_text(&classical),
+        &[Identity::generate_pq().to_public().to_string()],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("with_hybrid_identity"), "{err}");
+}

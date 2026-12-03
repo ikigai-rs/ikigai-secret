@@ -1847,7 +1847,7 @@ mod tests {
                  `identity = \"file:/etc/ikigai/age\"`.",
                 "entry 1 of `recipients` in [secret.store.a] is not an age recipient: a recipient \
                  begins with `age1`, as `age-keygen` and the age plugins print them.",
-                "entry 2 of `recipients` in [secret.store.a] is not a valid X25519 age recipient \
+                "entry 2 of `recipients` in [secret.store.a] is not a valid age recipient \
                  (its checksum or length is wrong).",
             ]
         );
