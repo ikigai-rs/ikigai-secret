@@ -1,0 +1,1 @@
+This directory is an ikigai-secret age-file store: each file is one secret, encrypted to the store's age recipients (open one with `age -d -i <identity>`). Keep plaintext out of it.

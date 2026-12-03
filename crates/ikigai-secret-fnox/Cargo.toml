@@ -33,7 +33,7 @@ fido2 = ["fnox-core/fido2"]
 # read-only refusal. 0.6.0 is the release on ikigai-core 0.5 (the core 0.5 cascade, ledger #4638);
 # 0.5.4 was the one that first accepted the `fnox` kind. ⚠ "0.6.0" is a CEILING too (<0.7.0). The
 # path is the workspace sibling; the version is what a published copy needs.
-ikigai-secret = { path = "../..", version = "0.6.0" }
+ikigai-secret = { path = "../..", version = "0.7.0" }
 # `Error` and `Result`, the types the `Backend` trait speaks. The core 0.5 cascade: 0.5.7 = clean
 # reuse on by default. ⚠ A ceiling too (<0.6.0).
 ikigai-core = "0.5.7"
