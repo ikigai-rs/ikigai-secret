@@ -35,7 +35,8 @@ never inlined, never cached.
   headless on every platform.
 - **Key generation** — the reserved op **`urn:secret:generate`** (`into=<keyname>`,
   `type=ed25519`|`age`) mints a keypair — an **Ed25519** *signing* key (PKCS8/SPKI PEM, read
-  by [`ikigai-sign`]) or an **`age`** X25519 *encryption* key (identity/recipient, read by
+  by [`ikigai-sign`]) or an **`age`** post-quantum hybrid *encryption* key (`AGE-SECRET-KEY-PQ-1…`
+  / `age1pq1…`, ML-KEM-768 + X25519, since 0.7.0; X25519 before) (identity/recipient, read by
   [`ikigai-encrypt`]) — **cap-gated** then **biometric-gated**. It WRITES two secrets, so it
   needs `urn:cap:secret:generate` AND the write scope for both names it writes
   (`urn:cap:secret:write:<name>` and `urn:cap:secret:write:<name>.pub`); it never replaces
@@ -204,6 +205,19 @@ recipients = ["age1…"]              # more recipients every item is sealed to 
   A plugin recipient needs a host-built `AgeKeys`; `X25519Keys` refuses one, saying so.
   `build()` still works: an `age-file` store it makes refuses every operation with a sentence
   saying the host gave it no identity.
+- **Post-quantum hybrid: write hybrid, read everything** (since 0.7.0, ledger #4703). Identity
+  text holding a hybrid identity (`AGE-SECRET-KEY-PQ-1…`) makes `X25519Keys` seal every item to
+  the hybrid recipient `mlkem768x25519` (ML-KEM-768 + X25519); an X25519 identity beside it keeps
+  opening what an older release sealed, and is no longer sealed to. Age refuses to seal one file
+  to a mix of hybrid and X25519 recipients, so the configured `recipients` switch with the
+  identity, all at once: beside a hybrid identity every entry must be `age1pq1…` (about 1,959
+  characters each), and an `age1…` entry is refused naming the entry and how to replace it; the
+  reverse is refused too. Identity text with no hybrid identity seals X25519 exactly as before.
+  `X25519Keys::new_identity_text()` is a new install's identity text (one hybrid identity), and
+  `X25519Keys::with_hybrid_identity(text)` is the upgrade step for an older store: the text with
+  a hybrid identity added after the X25519 one, or `None` when it already holds one. The host
+  writes either where `identity` names it (a temporary file renamed into place, after a copy of
+  the old file). `is_hybrid_sealed(bytes)` says whether an age file is sealed hybrid.
 - **A mixed store reads both.** A store moved in place from `file` (same `path`, `kind =
   "age-file"`) still serves its plaintext items; a write always encrypts, so each item is
   re-encrypted on its next write. An item is ciphertext exactly when it begins with age's header
@@ -217,7 +231,11 @@ recipients = ["age1…"]              # more recipients every item is sealed to 
   item it rewrites (`urn:cap:secret:write:<name>`; an item the caller may not write is neither
   read nor named), then the presence gate ("Encrypt the secrets in the store {store}"). A crash
   at any point leaves every item readable, as plaintext or as ciphertext; the answer is refused,
-  with its lines, when any item was left as it was, and running it again finishes the job.
+  with its lines, when any item was left as it was, and running it again finishes the job. With
+  keys that seal hybrid (`AgeKeys::seals_hybrid`), an item an older release sealed to X25519 is
+  opened and re-sealed hybrid the same way (`Reencrypted::resealed`, "re-sealed to the
+  post-quantum hybrid recipient"), and the run prints one line to stderr saying how many and
+  where the backup is.
 - **The default for new installs.** `found_install(home)` says what a host with no `[secret]`
   section finds, judged without reading any secret: `IKIGAI_SECRETS` set, a file store
   directory holding a secret, or (on a Mac) any Keychain item under `ikigai-secret` is an
@@ -261,7 +279,11 @@ age-file store (encrypted there), and the move out of a store laid out as 0.5.1 
 
 `tests/age_file.rs` pins the upgrade from a store as 0.5.1 wrote it (built byte for byte),
 `reencrypt` and its second run, a crash mid-reencrypt, a downgrade then a re-upgrade, the
-capability and presence order, and the new-install default.
+capability and presence order, and the new-install default. Its post-quantum half starts this
+release on the store EVERY older release wrote (`tests/fixtures/<version>/`, v0.2.0 to v0.6.0,
+each made by that tag's own code with `tests/fixtures/generate.sh`; see
+`tests/fixtures/README.md`), carries each to hybrid once, and pins a crash mid re-seal, a
+downgrade then a re-upgrade, and the refusal of a mixed recipient set.
 
 ## The fnox store
 
@@ -438,6 +460,58 @@ endpoint; before, one keyed by `secret` was silently ignored. The conformance su
   check, and a refusal is its answer with nothing deleted. Under `space(backend)` on a Mac that
   is a Touch ID prompt per delete, so a host deleting unattended injects its own gate through
   `space_with_gate`. A refused-by-capability delete never asks.
+
+## 0.7.0
+
+Post-quantum hybrid age keys (ledger #4703, the post-quantum readiness epic): everything this
+crate writes from now on can be sealed to the hybrid recipient `mlkem768x25519` (ML-KEM-768 +
+X25519), and every file an older release wrote (X25519, or plaintext) still opens. A MINOR
+release: the public `Reencrypted` struct gains a field, `AgeKeys` gains a method, `urn:secret:generate
+type=age` stores a different key format, and what an `age-file` store persists changes shape.
+
+- `ikigai-encrypt` `"0.6.0"` → `"0.7.0"` (age 0.13), and `rust-version = "1.88"`, its own. The
+  direct `age` 0.11 dependency is gone: `generate type=age` mints through
+  `ikigai_encrypt::age::Identity::generate_pq()`.
+- `urn:secret:generate type=age` mints a hybrid pair (`AGE-SECRET-KEY-PQ-1…` / `age1pq1…`).
+  ikigai-encrypt 0.7.0 reads both kinds, so a pair an older release minted keeps working.
+- `X25519Keys` seals hybrid when its identity text holds a hybrid identity, and refuses a mixed
+  recipient set; `X25519Keys::new_identity_text`, `X25519Keys::with_hybrid_identity`,
+  `AgeKeys::seals_hybrid` (default `false`, so a host's own keys change nothing),
+  `is_hybrid_sealed` and `Reencrypted::resealed`: see "The age-file store", above.
+- `reencrypt` re-seals X25519 items hybrid when the keys seal hybrid.
+- A refusal of a recipient that does not parse now says "a valid age recipient" (it said "a valid
+  X25519 age recipient").
+- `ikigai-secret-fnox` 0.2.0 → 0.3.0: on ikigai-secret 0.7.0 and `fnox-core = "1.52.0"`, fnox's
+  first release on age 0.13 (age 0.12 and 0.13 cannot share the workspace's one lock). Its API
+  is unchanged; its tests read a hybrid-sealed value and an X25519-sealed one through one
+  identity file.
+
+### Upgrade from older versions
+
+From ANY older release, not only 0.6.0; `tests/age_file.rs` starts this release on the store
+each tag wrote.
+
+- **A plaintext `file` store (0.5.2 and earlier).** It reads as before. To encrypt it, move it
+  in place to `kind = "age-file"` with a new identity (`X25519Keys::new_identity_text()`) and
+  run `reencrypt`: each item goes straight to hybrid, after a backup of the directory.
+- **An `age-file` store (0.5.3 to 0.6.0), sealed to X25519.** Nothing changes until the host
+  adds a hybrid identity: `X25519Keys::with_hybrid_identity(old_text)`, written over the
+  identity file atomically after a copy of the old one (it returns `None` when there is nothing
+  to add). From then on every write is hybrid, and `reencrypt` re-seals the X25519 items, one
+  at a time, each a temporary file renamed over the old, after a backup of the directory; a
+  crash leaves every item readable, and a second run finishes it or changes nothing. Configured
+  `recipients` must move to their `age1pq1…` form in the same step: an `age1…` recipient beside
+  a hybrid identity is refused, saying so.
+- **A key `generate type=age` stored (any release).** It is an X25519 identity and keeps
+  working with ikigai-encrypt 0.7.0. To move it, generate a new pair (a new name) and re-seal
+  what was sealed to the old one.
+- **A downgrade after the upgrade needs a manual step.** 0.6.0 and older refuse identity text
+  holding a hybrid identity (checked with the 0.6.0 tag's own code: "the identity text is not an
+  age identity: line 4: incorrect HRP"), and cannot open an item sealed hybrid. To run an older
+  release: keep the upgraded identity file, give the older release the X25519 lines only (the
+  copy made before the upgrade), and restore the store directory from the backup `reencrypt`
+  made, or leave the hybrid items, which it refuses one by one, naming each. Items it writes are
+  X25519; on re-upgrade the kept identity file opens both kinds and `reencrypt` re-seals them.
 
 ## 0.6.0
 
