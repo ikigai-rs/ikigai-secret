@@ -55,6 +55,10 @@ struct Fixture {
 }
 
 /// An age value as fnox's `age` provider reads it: the binary age file, base64.
+// age 0.13 deprecates the classic X25519 types for new keys, pointing at `age::pq`. The fixture
+// keeps X25519 on purpose: it is the identity `urn:secret:generate type=age` writes and the one
+// existing fnox configurations hold, so it is what this store must keep reading (ledger #4891).
+#[allow(deprecated)]
 fn sealed(recipient: &age::x25519::Recipient, value: &str) -> String {
     let bytes = age::encrypt(recipient, value.as_bytes()).unwrap();
     base64(&bytes)
@@ -83,6 +87,8 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 impl Fixture {
+    // X25519 on purpose: see `sealed`.
+    #[allow(deprecated)]
     fn new() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let identity = age::x25519::Identity::generate();

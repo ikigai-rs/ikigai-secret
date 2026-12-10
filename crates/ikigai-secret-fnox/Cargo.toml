@@ -41,9 +41,16 @@ ikigai-core = "0.5.7"
 # the `fnox` crate re-exports it beside the whole command-line program (a terminal UI, an MCP
 # server, a clipboard, an HTTP proxy), none of which a store needs. Its default features pull the
 # AWS, Azure, GCP, Keeper, Kubernetes, Enpass and FIDO2 SDKs, so they are off here and offered as
-# this crate's features above. ⚠ "1.50.0" admits every 1.x: the library is fnox's "first cut", so
+# this crate's features above. ⚠ "1.52.0" admits every 1.x: the library is fnox's "first cut", so
 # a later minor could change it; the tests here are what would notice.
-fnox-core = { version = "1.50.0", default-features = false }
+# The floor is 1.52.0 (ledger #4891), the first fnox-core on age 0.13, to match the dev-dependency
+# `age = "0.13"` below. age 0.13 links ml-kem 0.3 (`kem = "0.3"`, the stable 0.3.0); age 0.12
+# linked ml-kem 0.2, whose 0.2.3 pins `kem = "=0.3.0-pre.0"`. Cargo allows ONE kem 0.3.x, so a
+# graph holding both ages fell back to ml-kem 0.2.1, whose loose `kem = "0.3.0-pre.0"` admits the
+# stable kem 0.3.0, a different trait API: ml-kem 0.2.1 does not compile against it (E0046, E0053,
+# E0107, E0220, E0277). fnox-core 1.52.0 (2026-12-07) moving to age 0.13 is what made a fresh
+# resolve put both ages in one graph. Keep this floor and the `age` dev-dependency on one line.
+fnox-core = { version = "1.52.0", default-features = false }
 # A current-thread runtime per read: `Backend` is synchronous and fnox's `get` is async, and a
 # host calls the backend from inside its own runtime, where blocking on another future would
 # panic. fnox-core turns on tokio's other features itself.
@@ -51,8 +58,9 @@ tokio = { version = "1", features = ["rt"] }
 
 [dev-dependencies]
 # Test-only: the fixture's age identity and its sealed values, in the age format fnox's `age`
-# provider reads. 0.12 is the version fnox-core links, so it adds nothing to the build.
-age = "0.12"
+# provider reads. 0.13 is the version fnox-core (from 1.52.0) links, so it adds nothing to the
+# build. ⚠ Move it only with fnox-core's age: two ages in one graph is the ml-kem/kem break above.
+age = "0.13"
 tempfile = "3"
 toml = "0.8"
 # The routed space, driven through a kernel as a host would, to show a refused caller never
