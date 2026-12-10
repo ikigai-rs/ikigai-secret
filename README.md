@@ -439,6 +439,22 @@ endpoint; before, one keyed by `secret` was silently ignored. The conformance su
   is a Touch ID prompt per delete, so a host deleting unattended injects its own gate through
   `space_with_gate`. A refused-by-capability delete never asks.
 
+## Unreleased
+
+A build fix, so a patch (ledger #4891): `ikigai-secret-fnox` 0.2.0 → 0.2.1 when released. This
+crate's code and dependencies do not change; nothing persisted changes.
+
+- Main stopped compiling on a fresh resolve (no lock is shipped) once fnox-core 1.52.0
+  (2026-12-07) moved from age 0.12 to age 0.13. The connector's dev-dependency `age = "0.12"`
+  then put both ages in one graph: age 0.13 links ml-kem 0.3 (`kem = "0.3"`, the stable kem
+  0.3.0) and age 0.12 links ml-kem 0.2, whose 0.2.3 pins `kem = "=0.3.0-pre.0"`. Cargo allows one
+  kem 0.3.x, so it fell back to ml-kem 0.2.1, whose `kem = "0.3.0-pre.0"` admits kem 0.3.0, a
+  different trait API it does not compile against (E0046, E0053, E0107, E0220, E0277).
+- `ikigai-secret-fnox`: `fnox-core` `"1.50.0"` → `"1.52.0"` (the first on age 0.13) and the
+  dev-dependency `age` `"0.12"` → `"0.13"`, so the graph holds one age, one ml-kem 0.3 and the
+  stable kem 0.3.0. The fnox tests keep their classic X25519 fixture, which age 0.13 deprecates
+  for new keys, under a scoped `#[allow(deprecated)]`.
+
 ## 0.6.0
 
 Moved to ikigai-core 0.5.7 (the core 0.5 cascade, ledger #4638; 0.5.7 turns clean reuse on by
