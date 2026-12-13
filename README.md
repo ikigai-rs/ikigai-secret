@@ -469,7 +469,9 @@ X25519), and every file an older release wrote (X25519, or plaintext) still open
 release: the public `Reencrypted` struct gains a field, `AgeKeys` gains a method, `urn:secret:generate
 type=age` stores a different key format, and what an `age-file` store persists changes shape.
 
-- `ikigai-encrypt` `"0.6.0"` → `"0.7.0"` (age 0.13), and `rust-version = "1.88"`, its own. The
+- `ikigai-encrypt` `"0.6.0"` → `"0.7.0"` (age 0.13), and `rust-version = "1.89"`: ikigai-encrypt
+  declares 1.88, but a fresh resolve takes ml-kem 0.3.8 and keccak 0.2.3 (its post-quantum
+  dependencies), which declare 1.89, so `cargo +1.88 check` fails and 1.89 is the true floor. The
   direct `age` 0.11 dependency is gone: `generate type=age` mints through
   `ikigai_encrypt::age::Identity::generate_pq()`.
 - `urn:secret:generate type=age` mints a hybrid pair (`AGE-SECRET-KEY-PQ-1…` / `age1pq1…`).
@@ -489,7 +491,20 @@ type=age` stores a different key format, and what an `age-file` store persists c
 ### Upgrade from older versions
 
 From ANY older release, not only 0.6.0; `tests/age_file.rs` starts this release on the store
-each tag wrote.
+each tag wrote, and on the store 0.1.6 wrote (0.1.0 to 0.1.8 were published untagged; the
+fixture is built from 0.1.6's crates.io source).
+
+- **A `file` store written by 0.1.0 to 0.1.6: names outside `[a-z0-9_-]` cannot be carried.**
+  Those releases wrote each character outside `[A-Za-z0-9._-]` as `_` and kept uppercase and a
+  leading `.` verbatim; 0.1.7 and later write `%` and two hex digits instead. So an item stored
+  as `team:db` sits in the file `team_db`, and `team:db` is not found (an item named `API-KEY`
+  likewise; on a volume that folds case it is refused as ambiguous). The mapping lost the
+  name (`team:db`, `team/db` and `team_db` all became `team_db`), so no migration can tell
+  which it was. The manual step, before or after the upgrade: for each such item, read the
+  file's bytes under the name the file spells (`team_db`), store them under the item's real
+  name (`team:db`), and remove the old entry. Items whose names are in `[a-z0-9_-]` (and `.`
+  after the first character) open unchanged, and the store then goes to hybrid like any
+  plaintext store, below.
 
 - **A plaintext `file` store (0.5.2 and earlier).** It reads as before. To encrypt it, move it
   in place to `kind = "age-file"` with a new identity (`X25519Keys::new_identity_text()`) and

@@ -834,6 +834,57 @@ fn every_older_releases_store_opens_and_is_carried_to_hybrid_once() {
     }
 }
 
+/// ikigai-secret 0.1.0 to 0.1.6 (published untagged; the fixture is 0.1.6's crates.io source)
+/// wrote every character outside `[A-Za-z0-9._-]` as `_`, which no later release reads back:
+/// `team:db` was stored as `team_db`, which is also the file of the name `team_db`. The mapping
+/// lost the name, so it cannot be carried automatically. Every other item opens and goes to
+/// hybrid like any plaintext store, and the manual step the README gives (re-store the item
+/// under its name) carries the rest.
+#[test]
+fn a_0_1_6_store_opens_except_names_its_lossy_encoding_lost_and_the_manual_step_carries_them() {
+    let root = tempfile::tempdir().unwrap();
+    assert!(store_as_written_by("v0.1.6", root.path()).is_none());
+    let dir = root.path().join("secrets");
+    let file = FileBackend::new(&dir);
+
+    // What carries unchanged: every name inside the safe set, and the `generate type=age` pair.
+    assert_eq!(file.get("api.token").unwrap().unwrap(), b"tok-1234");
+    assert_eq!(
+        file.get("bin").unwrap().unwrap(),
+        b"\x00\x01\xff\xfe binary"
+    );
+    let identity = file.get("owner.enc").unwrap().unwrap();
+    let parsed =
+        ikigai_encrypt::age::parse_identities(std::str::from_utf8(&identity).unwrap()).unwrap();
+    assert_eq!(
+        parsed[0].to_public().to_string().as_bytes(),
+        file.get("owner.enc.pub").unwrap().unwrap()
+    );
+    // What does not: `team:db` is not found under its name, only under the lossy `team_db`.
+    assert!(file.get("team:db").unwrap().is_none());
+    assert_eq!(
+        file.get("team_db").unwrap().unwrap(),
+        b"postgres://u:p@db/x"
+    );
+
+    // The manual step: re-store the item under its name, then remove the lossy entry.
+    let value = file.get("team_db").unwrap().unwrap();
+    file.set("team:db", &value).unwrap();
+    file.delete("team_db").unwrap();
+    reads_as_written(&file, "v0.1.6");
+
+    // From there it is a plaintext store like 0.5.2's: straight to hybrid, once.
+    let keys = Arc::new(X25519Keys::new(&X25519Keys::new_identity_text(), &[]).unwrap());
+    let backend = AgeFileBackend::new(&dir, keys);
+    reads_as_written(&backend, "v0.1.6");
+    let report = backend.reencrypt(&|_| true).unwrap();
+    assert_eq!((report.encrypted, report.left), (5, 0), "{report}");
+    assert!(FIXTURE_FILES.iter().all(|f| is_hybrid(root.path(), f)));
+    reads_as_written(&backend, "v0.1.6");
+    let again = backend.reencrypt(&|_| true).unwrap();
+    assert_eq!((again.encrypted, again.resealed, again.left), (0, 0, 0));
+}
+
 #[test]
 fn a_new_install_identity_is_hybrid_and_seals_hybrid() {
     let text = X25519Keys::new_identity_text();
