@@ -58,10 +58,8 @@ fn entries(dir: &Path) -> Vec<String> {
 
 /// The recipient an `age` identity's private half derives.
 fn recipient_of(identity: &[u8]) -> String {
-    use std::str::FromStr;
     let identity = std::str::from_utf8(identity).expect("an age identity is text");
-    age::x25519::Identity::from_str(identity)
-        .expect("an age identity parses")
+    ikigai_encrypt::age::parse_identities(identity).expect("an age identity parses")[0]
         .to_public()
         .to_string()
 }

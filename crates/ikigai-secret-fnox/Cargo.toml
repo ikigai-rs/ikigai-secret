@@ -1,9 +1,9 @@
 [package]
 name = "ikigai-secret-fnox"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-# fnox-core 1.51.0 (2026-11-30) declares rust-version 1.95, and `fnox-core = "1.50.0"` below admits
-# it, so a fresh resolve cannot build this crate on anything older (1.50.0 declared 1.91.1). CI's
+# fnox-core 1.52.0 (2026-12-07, the pin below) declares rust-version 1.95, as 1.51.0 did, so a
+# fresh resolve cannot build this crate on anything older (1.50.0 declared 1.91.1). CI's
 # msrv job reads the highest rust-version in the workspace and runs clippy and the tests on it,
 # for ikigai-secret too.
 rust-version = "1.95"
@@ -30,10 +30,11 @@ fido2 = ["fnox-core/fido2"]
 
 [dependencies]
 # The `Backend` trait, the checked `[secret]` section (`StoreKind::Fnox`, `FnoxNames`) and the
-# read-only refusal. 0.6.0 is the release on ikigai-core 0.5 (the core 0.5 cascade, ledger #4638);
-# 0.5.4 was the one that first accepted the `fnox` kind. ⚠ "0.6.0" is a CEILING too (<0.7.0). The
+# read-only refusal. 0.7.0 is the post-quantum release (ledger #4703), on ikigai-encrypt 0.7.0 and
+# so age 0.13, as fnox-core 1.52.0 is; 0.6.0 was the release on ikigai-core 0.5 (ledger #4638) and
+# 0.5.4 the one that first accepted the `fnox` kind. ⚠ "0.7.0" is a CEILING too (<0.8.0). The
 # path is the workspace sibling; the version is what a published copy needs.
-ikigai-secret = { path = "../..", version = "0.6.0" }
+ikigai-secret = { path = "../..", version = "0.7.0" }
 # `Error` and `Result`, the types the `Backend` trait speaks. The core 0.5 cascade: 0.5.7 = clean
 # reuse on by default. ⚠ A ceiling too (<0.6.0).
 ikigai-core = "0.5.7"
@@ -41,9 +42,11 @@ ikigai-core = "0.5.7"
 # the `fnox` crate re-exports it beside the whole command-line program (a terminal UI, an MCP
 # server, a clipboard, an HTTP proxy), none of which a store needs. Its default features pull the
 # AWS, Azure, GCP, Keeper, Kubernetes, Enpass and FIDO2 SDKs, so they are off here and offered as
-# this crate's features above. ⚠ "1.50.0" admits every 1.x: the library is fnox's "first cut", so
-# a later minor could change it; the tests here are what would notice.
-fnox-core = { version = "1.50.0", default-features = false }
+# this crate's features above. 1.52.0 is the first release on age 0.13 (jdx/fnox#1297), which the
+# workspace's one lock needs: ikigai-encrypt 0.7.0 links age 0.13, and age 0.12 and 0.13 cannot
+# share one `kem` (ledger #4703). ⚠ "1.52.0" admits every 1.x: the library is fnox's "first cut",
+# so a later minor could change it; the tests here are what would notice.
+fnox-core = { version = "1.52.0", default-features = false }
 # A current-thread runtime per read: `Backend` is synchronous and fnox's `get` is async, and a
 # host calls the backend from inside its own runtime, where blocking on another future would
 # panic. fnox-core turns on tokio's other features itself.
@@ -51,8 +54,8 @@ tokio = { version = "1", features = ["rt"] }
 
 [dev-dependencies]
 # Test-only: the fixture's age identity and its sealed values, in the age format fnox's `age`
-# provider reads. 0.12 is the version fnox-core links, so it adds nothing to the build.
-age = "0.12"
+# provider reads. 0.13 is the version fnox-core 1.52.0 links, so it adds nothing to the build.
+age = { version = "0.13.0", default-features = false, features = ["legacy"] }
 tempfile = "3"
 toml = "0.8"
 # The routed space, driven through a kernel as a host would, to show a refused caller never

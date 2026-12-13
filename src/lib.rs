@@ -14,7 +14,7 @@
 //!   injects a stub, so every gated operation runs headless on every platform.
 //! - **Key generation**: the reserved operation `urn:secret:generate` (`into=<keyname>`,
 //!   `type=ed25519`|`age`) mints a keypair — an **Ed25519** signing key (PKCS8/SPKI PEM,
-//!   read by `ikigai-sign`) or an **`age`** X25519 encryption key (identity/recipient, read
+//!   read by `ikigai-sign`) or an **`age`** post-quantum hybrid encryption key (identity/recipient, read
 //!   by `ikigai-encrypt`) — storing the private half under `<name>` and the public half
 //!   under `<name>.pub`, and returning the public half. Cap-gated (`urn:cap:secret:generate`
 //!   AND the write scope of both names it writes) and biometric-gated; it never replaces a
@@ -74,7 +74,8 @@ mod inspect;
 mod ops;
 mod store;
 pub use age_file::{
-    AgeError, AgeFileBackend, AgeKeys, Reencrypted, X25519Keys, AGE_HEADER, HOST_DEFAULT_IDENTITY,
+    is_hybrid_sealed, AgeError, AgeFileBackend, AgeKeys, Reencrypted, X25519Keys, AGE_HEADER,
+    HOST_DEFAULT_IDENTITY,
 };
 pub use file::FileBackend;
 pub use inspect::{
@@ -639,8 +640,9 @@ fn generate_ed25519() -> Result<(String, String)> {
 /// `ikigai-encrypt`'s `key=`/`to=` resources consume. The encryption dual of the ed25519
 /// signing key; one identity, two keys (sign + encrypt), both custodied here.
 fn generate_age() -> (String, String) {
-    use age::secrecy::ExposeSecret;
-    let identity = age::x25519::Identity::generate();
+    use ikigai_encrypt::age::{ExposeSecret, Identity};
+    // Post-quantum hybrid (ML-KEM-768 + X25519): `AGE-SECRET-KEY-PQ-1…` / `age1pq1…`.
+    let identity = Identity::generate_pq();
     let recipient = identity.to_public().to_string();
     let secret = identity.to_string().expose_secret().to_string();
     (secret, recipient)
@@ -1099,7 +1101,7 @@ impl Endpoint for GenerateEndpoint {
             .summary(
                 "Mint a keypair into the keystore: an Ed25519 signing key (`type=ed25519`, the \
                  default; PKCS8-PEM private, SPKI-PEM public, read by ikigai-sign) or an `age` \
-                 X25519 encryption key (`type=age`; identity/recipient, read by ikigai-encrypt). \
+                 post-quantum hybrid encryption key (`type=age`; identity/recipient, read by ikigai-encrypt). \
                  The private half is stored under `<into>`, the public half under `<into>.pub`, \
                  and only the public half is returned. Requires `urn:cap:secret:generate` AND \
                  the write scope for both names it writes (`urn:cap:secret:write:<into>` and \
@@ -1791,18 +1793,17 @@ mod tests {
     // "the pair matches" guarantee holds headless everywhere. The endpoint's path past its
     // presence gate is exercised below with the gate stubbed, on every platform.
     #[test]
-    fn generate_age_produces_a_matching_x25519_pair() {
-        use std::str::FromStr;
+    fn generate_age_produces_a_matching_hybrid_pair() {
         let (identity, recipient) = generate_age();
         // The exact age formats `ikigai-encrypt` consumes as `key=`/`to=`.
         assert!(
-            identity.starts_with("AGE-SECRET-KEY-1"),
+            identity.starts_with("AGE-SECRET-KEY-PQ-1"),
             "identity: {identity}"
         );
-        assert!(recipient.starts_with("age1"), "recipient: {recipient}");
+        assert!(recipient.starts_with("age1pq1"), "recipient: {recipient}");
         // The identity's public half IS the stored recipient (a real keypair).
-        let id = age::x25519::Identity::from_str(&identity).expect("valid age identity");
-        assert_eq!(id.to_public().to_string(), recipient);
+        let ids = ikigai_encrypt::age::parse_identities(&identity).expect("valid age identity");
+        assert_eq!(ids[0].to_public().to_string(), recipient);
         // Fresh randomness: a second keygen differs.
         let (other, _) = generate_age();
         assert_ne!(identity, other);

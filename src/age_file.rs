@@ -81,10 +81,28 @@ pub trait AgeKeys: Send + Sync {
     fn seal(&self, plaintext: &[u8]) -> std::result::Result<Vec<u8>, AgeError>;
     /// Open a binary age file sealed to one of the store's identities.
     fn open(&self, ciphertext: &[u8]) -> std::result::Result<Vec<u8>, AgeError>;
+    /// Whether [`seal`](AgeKeys::seal) writes post-quantum hybrid files. `reencrypt` uses it to
+    /// re-seal an item an older release sealed to X25519. A host's own implementation that does
+    /// not say keeps the default, `false`, and its items are left as they are.
+    fn seals_hybrid(&self) -> bool {
+        false
+    }
 }
 
-/// X25519 age keys: identities read from text, sealing to their own recipients and to the
-/// configured X25519 recipients, through `ikigai_encrypt::age`.
+/// Whether a binary age file is sealed to the post-quantum hybrid recipient (`mlkem768x25519`):
+/// its header carries that stanza. Reads only the header, never a key.
+pub fn is_hybrid_sealed(ciphertext: &[u8]) -> bool {
+    let head = &ciphertext[..ciphertext.len().min(8192)];
+    let text = String::from_utf8_lossy(head);
+    text.lines()
+        .take_while(|line| !line.starts_with("---"))
+        .any(|line| line.starts_with("-> mlkem768x25519"))
+}
+
+/// Age keys from identity text: post-quantum hybrid (`mlkem768x25519`) when the text holds a
+/// hybrid identity, X25519 otherwise (the name is from the release that had only X25519), sealing
+/// to their own recipients and to the configured ones, through `ikigai_encrypt::age`. An X25519
+/// identity beside a hybrid one keeps opening what an older release sealed.
 ///
 /// ```
 /// use ikigai_secret::{AgeKeys, X25519Keys};
@@ -106,6 +124,7 @@ pub trait AgeKeys: Send + Sync {
 pub struct X25519Keys {
     identities: Vec<sealed::Identity>,
     recipients: Vec<sealed::Recipient>,
+    hybrid: bool,
 }
 
 impl fmt::Debug for X25519Keys {
@@ -119,12 +138,16 @@ impl fmt::Debug for X25519Keys {
 }
 
 impl X25519Keys {
-    /// Keys from `identity_text` (one `AGE-SECRET-KEY-1…` per line; blank lines and `#` comments
-    /// allowed, as age's own identity files are) and the store's configured `recipients`. Items
-    /// are sealed to each identity's own recipient and to every configured one.
+    /// Keys from `identity_text` (one `AGE-SECRET-KEY-PQ-1…` or `AGE-SECRET-KEY-1…` per line;
+    /// blank lines and `#` comments allowed, as age's own identity files are) and the store's
+    /// configured `recipients`. Every identity OPENS. Items are SEALED to one kind only, since
+    /// age refuses a mix: with a post-quantum hybrid identity in the text, to the hybrid
+    /// identities' own recipients and to every configured one, which must all be `age1pq1…`;
+    /// with none, to the X25519 ones as before, and the configured ones must be `age1…`.
     ///
     /// Refused, naming the line or the entry and never echoing a key: identity text with no
-    /// identity or a line that is not one, and a recipient that is not an X25519 age recipient.
+    /// identity or a line that is not one, a recipient that is not an age recipient, and a
+    /// recipient of the other kind than the store seals to (the refusal says how to switch).
     /// A plugin recipient (`age1yubikey1…`, `age1se1…`) is refused here because sealing to one
     /// runs its plugin, which only a host may do; such a host implements [`AgeKeys`] itself.
     pub fn new(identity_text: &str, recipients: &[String]) -> Result<Self> {
@@ -139,21 +162,49 @@ impl X25519Keys {
                     other => format!("the identity text is not an age identity: {other}"),
                 },
             })?;
+        // One file is sealed to one kind of recipient (age refuses a mix). With a hybrid identity
+        // in the text the store seals hybrid: the X25519 identities stay for OPENING the files an
+        // older release sealed, and are not sealed to. With none, it seals X25519, as before.
+        let hybrid = identities.iter().any(|i| i.to_public().is_post_quantum());
         let mut sealed_to: Vec<sealed::Recipient> = identities
             .iter()
             .map(|identity| identity.to_public())
+            .filter(|r| r.is_post_quantum() == hybrid)
             .collect();
         for (index, recipient) in recipients.iter().enumerate() {
             let entry = index + 1;
             match recipient_kind(recipient) {
-                Ok(RecipientKind::X25519(parsed)) => sealed_to.push(parsed),
+                Ok(RecipientKind::Age(parsed)) => {
+                    if parsed.is_post_quantum() != hybrid {
+                        return Err(Error::InvalidArgument {
+                            name: "recipients".into(),
+                            detail: if hybrid {
+                                format!(
+                                    "entry {entry} of `recipients` is an X25519 recipient, and this \
+                                     store's identity is post-quantum hybrid: one file cannot be \
+                                     sealed to both. Replace it with that key's `age1pq1…` \
+                                     recipient (a recovery key is minted with `urn:secret:generate \
+                                     type=age`), then try again"
+                                )
+                            } else {
+                                format!(
+                                    "entry {entry} of `recipients` is a post-quantum recipient, and \
+                                     this store's identity is X25519: one file cannot be sealed to \
+                                     both. Add a hybrid identity to the store first \
+                                     (`X25519Keys::with_hybrid_identity`), then try again"
+                                )
+                            },
+                        });
+                    }
+                    sealed_to.push(parsed)
+                }
                 Ok(RecipientKind::Plugin(plugin)) => {
                     return Err(Error::InvalidArgument {
                         name: "recipients".into(),
                         detail: format!(
                             "entry {entry} of `recipients` is an age-plugin-{plugin} recipient, \
                              and sealing to it runs that plugin, which only the host may do; \
-                             these keys seal to X25519 recipients only"
+                             these keys seal to age recipients only"
                         ),
                     })
                 }
@@ -170,11 +221,55 @@ impl X25519Keys {
         Ok(X25519Keys {
             identities,
             recipients: sealed_to,
+            hybrid,
         })
+    }
+
+    /// A new install's identity text: one freshly minted post-quantum hybrid identity
+    /// (`AGE-SECRET-KEY-PQ-1…`, ML-KEM-768 + X25519) under a comment, for the host to write where
+    /// the store's `identity` names (mode `0600`, a temporary file renamed into place). Keys built
+    /// from it with [`X25519Keys::new`] seal hybrid. A store an older release made keeps its
+    /// X25519 identity and is carried across with [`X25519Keys::with_hybrid_identity`] instead.
+    pub fn new_identity_text() -> String {
+        let fresh = sealed::Identity::generate_pq();
+        format!(
+            "# the store's age identity, post-quantum hybrid, minted by ikigai-secret\n{}\n",
+            sealed::ExposeSecret::expose_secret(&fresh.to_string())
+        )
+    }
+
+    /// The identity text with a post-quantum hybrid identity added, for the host to write back
+    /// (atomically: a temporary file renamed over the old one, after a backup). The upgrade step
+    /// for a store whose identity an older release minted as X25519: the X25519 identity stays in
+    /// the text, so every file it sealed still opens, and [`X25519Keys::new`] on the new text
+    /// seals hybrid. `Ok(None)` when the text already holds a hybrid identity (idempotent: a
+    /// second run adds nothing). Refuses text that is not an age identity file.
+    pub fn with_hybrid_identity(identity_text: &str) -> Result<Option<String>> {
+        let identities =
+            sealed::parse_identities(identity_text).map_err(|e| Error::InvalidArgument {
+                name: "identity".into(),
+                detail: format!("the identity text is not an age identity: {e}"),
+            })?;
+        if identities.iter().any(|i| i.to_public().is_post_quantum()) {
+            return Ok(None);
+        }
+        let fresh = sealed::Identity::generate_pq();
+        let mut text = identity_text.to_string();
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("# post-quantum hybrid identity added by ikigai-secret 0.7\n");
+        text.push_str(sealed::ExposeSecret::expose_secret(&fresh.to_string()));
+        text.push('\n');
+        Ok(Some(text))
     }
 }
 
 impl AgeKeys for X25519Keys {
+    fn seals_hybrid(&self) -> bool {
+        self.hybrid
+    }
+
     fn seal(&self, plaintext: &[u8]) -> std::result::Result<Vec<u8>, AgeError> {
         sealed::seal(plaintext, &self.recipients)
             .map_err(|e| AgeError::Failed(format!("age could not seal it ({})", seal_words(&e))))
@@ -202,8 +297,9 @@ fn seal_words(e: &sealed::Error) -> String {
 
 /// What a configured recipient is.
 pub(crate) enum RecipientKind {
-    /// An X25519 recipient (`age1…`), parsed and checked (never a low-order point).
-    X25519(sealed::Recipient),
+    /// An X25519 (`age1…`) or hybrid (`age1pq1…`) recipient, parsed and checked (never a
+    /// low-order point).
+    Age(sealed::Recipient),
     /// A plugin recipient (`age1<plugin>1…`), named by its plugin.
     Plugin(String),
 }
@@ -222,18 +318,16 @@ pub(crate) fn recipient_kind(recipient: &str) -> std::result::Result<RecipientKi
     }
     let separator = recipient.rfind('1').ok_or_else(not_one)?;
     let readable = &recipient[..separator];
-    if readable == "age" {
+    if readable == "age" || readable == "age1pq" {
         return match sealed::parse_recipients(recipient) {
-            Ok(mut parsed) if parsed.len() == 1 => Ok(RecipientKind::X25519(parsed.remove(0))),
+            Ok(mut parsed) if parsed.len() == 1 => Ok(RecipientKind::Age(parsed.remove(0))),
             Ok(_) => Err(not_one()),
             Err(sealed::Error::LowOrder { .. }) => {
                 Err("is a low-order X25519 point, which anyone could open a file sealed to".into())
             }
-            Err(_) => Err(
-                "is not a valid X25519 age recipient (its checksum or length is \
+            Err(_) => Err("is not a valid age recipient (its checksum or length is \
                            wrong)"
-                    .into(),
-            ),
+                .into()),
         };
     }
     match readable.strip_prefix("age1") {
@@ -370,6 +464,7 @@ impl Backend for AgeFileBackend {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Outcome {
     Encrypted,
+    Resealed,
     Already,
     ForeignKey,
     Corrupt,
@@ -391,6 +486,8 @@ pub struct Reencrypted {
     pub lines: Vec<String>,
     /// Items encrypted by this run.
     pub encrypted: usize,
+    /// Items an older release sealed to X25519, opened and re-sealed hybrid by this run.
+    pub resealed: usize,
     /// Items that were already encrypted, opened by this store's identity, and left unchanged.
     pub already: usize,
     /// Items left as they are because they could not be converted or read: an age file sealed to
@@ -422,10 +519,17 @@ impl fmt::Display for Reencrypted {
         let items = |n: usize| if n == 1 { "item" } else { "items" };
         write!(
             f,
-            "Encrypted {} {}; {} already encrypted; {} left as {}. Only items this capability may \
-             write were looked at.",
+            "Encrypted {} {}; ",
             self.encrypted,
-            items(self.encrypted),
+            items(self.encrypted)
+        )?;
+        if self.resealed > 0 {
+            write!(f, "re-sealed {} to hybrid; ", self.resealed)?;
+        }
+        write!(
+            f,
+            "{} already encrypted; {} left as {}. Only items this capability may write were \
+             looked at.",
             self.already,
             self.left,
             if self.left == 1 {
@@ -462,6 +566,7 @@ fn reencrypt_dir(
         backup: None,
         lines: Vec::new(),
         encrypted: 0,
+        resealed: 0,
         already: 0,
         left: 0,
     };
@@ -479,6 +584,12 @@ fn reencrypt_dir(
             Ok(Some((bytes, stamp))) => {
                 if bytes.starts_with(AGE_HEADER) {
                     let outcome = match keys.open(&bytes) {
+                        // Sealed to X25519 by an older release, and this store now seals
+                        // hybrid: re-seal it (the step that carries it across).
+                        Ok(plain) if keys.seals_hybrid() && !is_hybrid_sealed(&bytes) => {
+                            judged.push((item, Outcome::Resealed, Some((plain, stamp))));
+                            continue;
+                        }
                         Ok(_) => Outcome::Already,
                         Err(AgeError::NoMatchingKey) => Outcome::ForeignKey,
                         Err(AgeError::Corrupt) => Outcome::Corrupt,
@@ -505,11 +616,13 @@ fn reencrypt_dir(
         file::mark_age_file(dir)?;
     }
     for (item, outcome, plain) in judged {
+        let resealing = outcome == Outcome::Resealed;
         let outcome = match plain {
             None => outcome,
             Some((bytes, stamp)) => match keys.seal(&bytes) {
                 Err(e) => Outcome::Failed(format!("it could not be sealed: {e}")),
                 Ok(sealed) => match file::replace_if_unchanged(dir, &item.file, &stamp, &sealed) {
+                    Ok(true) if resealing => Outcome::Resealed,
                     Ok(true) => Outcome::Encrypted,
                     Ok(false) => Outcome::Changed,
                     Err(e) => Outcome::Failed(format!("it could not be written: {}", message(e))),
@@ -521,6 +634,10 @@ fn reencrypt_dir(
             Outcome::Encrypted => {
                 report.encrypted += 1;
                 format!("{name}: encrypted.")
+            }
+            Outcome::Resealed => {
+                report.resealed += 1;
+                format!("{name}: re-sealed to the post-quantum hybrid recipient.")
             }
             Outcome::Already => {
                 report.already += 1;
@@ -553,6 +670,17 @@ fn reencrypt_dir(
             }
         };
         report.lines.push(line);
+    }
+    if report.resealed > 0 {
+        eprintln!(
+            "ikigai-secret: re-sealed {} age-file item(s) from X25519 to the post-quantum hybrid \
+             recipient (backup: {}).",
+            report.resealed,
+            report
+                .backup
+                .as_ref()
+                .map_or("none".to_string(), |b| b.display().to_string())
+        );
     }
     Ok(report)
 }

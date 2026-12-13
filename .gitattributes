@@ -1,0 +1,3 @@
+# What older releases wrote (age files, binary items): stored and compared as bytes, never
+# diffed as text. The generators beside them (`gen/`, `generate.sh`, `README.md`) stay text.
+tests/fixtures/v*/** binary
