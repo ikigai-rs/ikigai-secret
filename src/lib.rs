@@ -71,6 +71,7 @@ use ikigai_core::{
 mod age_file;
 mod file;
 mod inspect;
+mod log;
 mod ops;
 mod store;
 pub use age_file::{
@@ -81,6 +82,7 @@ pub use file::FileBackend;
 pub use inspect::{
     INSPECT_SCOPE, ROUTE_IRI, ROUTE_SECRET_TEMPLATE, STORE_IRI, STORE_NAME_TEMPLATE,
 };
+pub use log::{ACCESS_CLASS, CAP_LOG_WRITE, LOG_WRITE};
 pub use ops::{COPY_TEMPLATE, REENCRYPT_TEMPLATE};
 pub use store::{
     fnox_escape, fnox_read_only, is_fnox_key, FnoxNames, Found, RouteSpec, RouteTable, Routed,
@@ -444,7 +446,7 @@ pub fn space(backend: Arc<dyn Backend>) -> EndpointSpace {
 /// assert_eq!(unlock(&kernel).unwrap().bytes, b"unlocked");
 /// ```
 pub fn space_with_gate(backend: Arc<dyn Backend>, gate: Arc<dyn PresenceGate>) -> EndpointSpace {
-    secret_space(backend, gate, None)
+    secret_space(backend, gate, None, false)
 }
 
 /// The `urn:secret:*` space over a [`RoutingBackend`], gated by the platform's
@@ -506,7 +508,33 @@ pub fn routed_space_with_gate(
     routing: Arc<RoutingBackend>,
     gate: Arc<dyn PresenceGate>,
 ) -> EndpointSpace {
-    secret_space(routing.clone(), gate, Some(routing))
+    secret_space(routing.clone(), gate, Some(routing), false)
+}
+
+/// [`routed_space_with_gate`], writing one ikigai-log line per secret read, write and delete
+/// (ledger #4493, `docs/storage-backends.md` section 10, task 8).
+///
+/// Every `Source`, `Sink` and `Delete` on `urn:secret:{name}` that passes its capability check
+/// writes one entry through ikigai-log's [`LOG_WRITE`]: class [`ACCESS_CLASS`], about
+/// `urn:secret:<name>`, with `verb=` (`source`, `sink`, `delete`), `store=` (the store the name
+/// routes to) and `outcome=` (`ok`, `not-found`, `refused`, `failed`); ikigai-log adds the
+/// caller's principal. Never the value, its length or a hash of it. `Exists` and the other
+/// resources of the space write nothing.
+///
+/// Those three verbs then require ikigai-log's [`CAP_LOG_WRITE`] beside the name's own scope, and
+/// declare it. It is checked with that scope, before any store is consulted, so a caller
+/// without it learns nothing and nothing is logged; the sub-request runs under that scope and
+/// the caller's principal alone. So a host that mounts this space mounts ikigai-log's space
+/// too, and grants `urn:cap:log:write` to every holder of a `urn:cap:secret:read:`, `write:` or
+/// `delete:` scope.
+///
+/// When the entry cannot be written, a read answers that error and never the value (no read
+/// goes unlogged); a write or delete that already happened says so in its error.
+pub fn logged_routed_space_with_gate(
+    routing: Arc<RoutingBackend>,
+    gate: Arc<dyn PresenceGate>,
+) -> EndpointSpace {
+    secret_space(routing.clone(), gate, Some(routing), true)
 }
 
 /// The faces over `backend`, with the inspection resources ahead of the template when `routing`
@@ -515,7 +543,10 @@ fn secret_space(
     backend: Arc<dyn Backend>,
     gate: Arc<dyn PresenceGate>,
     routing: Option<Arc<RoutingBackend>>,
+    logged: bool,
 ) -> EndpointSpace {
+    // The log line names the store a name routes to, so only the routed space logs.
+    let log = if logged { routing.clone() } else { None };
     let mut space = EndpointSpace::new()
         .bind(
             Exact::new(UNLOCK_IRI),
@@ -538,7 +569,7 @@ fn secret_space(
     }
     space.bind(
         UriTemplate::parse("urn:secret:{name}").expect("valid template"),
-        SecretEndpoint { backend, gate },
+        SecretEndpoint { backend, gate, log },
     )
 }
 
@@ -705,6 +736,45 @@ struct SecretEndpoint {
     backend: Arc<dyn Backend>,
     /// Asked by `Delete` alone, last: removing a secret needs a person at the machine.
     gate: Arc<dyn PresenceGate>,
+    /// Set in the logged space ([`logged_routed_space_with_gate`]): the routes, which say the
+    /// store each line names. `Source`, `Sink` and `Delete` then also require
+    /// [`CAP_LOG_WRITE`] and write one ikigai-log line each.
+    log: Option<Arc<RoutingBackend>>,
+}
+
+impl SecretEndpoint {
+    /// The exact-name check, plus [`CAP_LOG_WRITE`] in the logged space: both before any store
+    /// is consulted, so a refused call is never logged and learns nothing.
+    fn check(&self, inv: &Invocation<'_>, scope: &str, doing: String) -> Result<()> {
+        if !inv.capability.allows(scope) {
+            return Err(Error::Denied(format!("{doing} requires `{scope}`").into()));
+        }
+        if self.log.is_some() && !inv.capability.allows(CAP_LOG_WRITE) {
+            return Err(Error::Denied(
+                format!("{doing} requires `{CAP_LOG_WRITE}` too: every read, write and delete here is logged").into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// In the logged space, write the line for `verb` on `name` with `result`'s outcome. When
+    /// the line cannot be written, its error replaces `result`, so a value is never answered
+    /// unlogged. Outside it, `result` unchanged.
+    async fn logged<T>(
+        &self,
+        inv: &Invocation<'_>,
+        name: &str,
+        verb: Verb,
+        result: Result<T>,
+    ) -> Result<T> {
+        let Some(routing) = &self.log else {
+            return result;
+        };
+        let store = routing.config().route_for(name).store.to_owned();
+        let outcome = log::outcome(&result);
+        log::write(inv, name, verb, &store, outcome).await?;
+        result
+    }
 }
 
 #[async_trait]
@@ -722,15 +792,12 @@ impl Endpoint for SecretEndpoint {
                 // The kernel already enforced the declared `urn:cap:secret:read:*` floor
                 // (some grant under the prefix); this is the exact-name rule behind it.
                 let scope = format!("urn:cap:secret:read:{name}");
-                if !inv.capability.allows(&scope) {
-                    return Err(Error::Denied(
-                        format!("reading `{name}` requires `{scope}`").into(),
-                    ));
-                }
-                let bytes = self
+                self.check(inv, &scope, format!("reading `{name}`"))?;
+                let read = self
                     .backend
-                    .get(&name)?
-                    .ok_or_else(|| Error::NotFound(format!("no secret `{name}`")))?;
+                    .get(&name)
+                    .and_then(|v| v.ok_or_else(|| Error::NotFound(format!("no secret `{name}`"))));
+                let bytes = self.logged(inv, &name, Verb::Source, read).await?;
                 // Never cacheable — a secret must not linger in a shared cache. The
                 // default expiry is `Always`; nothing here opts into caching.
                 Ok(Representation::new(
@@ -742,22 +809,21 @@ impl Endpoint for SecretEndpoint {
             // in the keystore OWNED BY THIS PROCESS. The value is the piped `content`.
             Verb::Sink => {
                 let scope = format!("urn:cap:secret:write:{name}");
-                if !inv.capability.allows(&scope) {
-                    return Err(Error::Denied(
-                        format!("writing `{name}` requires `{scope}`").into(),
-                    ));
-                }
+                self.check(inv, &scope, format!("writing `{name}`"))?;
                 // Any bytes: the read face serves `application/octet-stream`, so the write face
                 // takes exactly what it may hand back (a binary key, not only text).
                 let value = inv.inline_arg("content")?;
                 // A store that takes no writes (a read-only route) refuses here, after the
                 // capability check, so an ungranted caller never learns where the name lives.
-                self.backend.accepts_writes(&name)?;
                 // `replace`, never a delete here followed by a set: how a store replaces is
                 // the store's to say. The file store renames a fully written file over the old
                 // one, so a failed write keeps the previous secret; the Keychain deletes and
                 // re-adds to re-home the item's access control (see `KeychainBackend`).
-                self.backend.replace(&name, value)?;
+                let written = self
+                    .backend
+                    .accepts_writes(&name)
+                    .and_then(|()| self.backend.replace(&name, value));
+                self.logged(inv, &name, Verb::Sink, written).await?;
                 // Not cacheable, and the reply carries no secret material.
                 Ok(Representation::new(
                     ReprType::new("text/plain"),
@@ -786,20 +852,19 @@ impl Endpoint for SecretEndpoint {
             // Idempotent, as the store's `delete` is: an absent secret answers the same.
             Verb::Delete => {
                 let scope = format!("urn:cap:secret:delete:{name}");
-                if !inv.capability.allows(&scope) {
-                    return Err(Error::Denied(
-                        format!("deleting `{name}` requires `{scope}`").into(),
-                    ));
-                }
+                self.check(inv, &scope, format!("deleting `{name}`"))?;
                 // A store that takes no writes refuses before the gate, so nobody proves
                 // presence for a delete that cannot happen.
-                self.backend.accepts_writes(&name)?;
                 // Then presence, after every capability and argument check (a refused caller
                 // never reaches the gate) and before the keystore: the gate's refusal is the
                 // answer, and nothing is deleted. Asked whether or not the name holds a
                 // secret, so the prompt says nothing about the store.
-                self.gate.require(&format!("Delete secret {name}"))?;
-                self.backend.delete(&name)?;
+                let deleted = self
+                    .backend
+                    .accepts_writes(&name)
+                    .and_then(|()| self.gate.require(&format!("Delete secret {name}")))
+                    .and_then(|()| self.backend.delete(&name));
+                self.logged(inv, &name, Verb::Delete, deleted).await?;
                 Ok(Representation::new(
                     ReprType::new("text/plain"),
                     b"deleted".to_vec(),
@@ -824,6 +889,14 @@ impl Endpoint for SecretEndpoint {
                 .class(XSD_STRING)
                 .binding()
         };
+        // In the logged space, the three verbs that write a log line also need ikigai-log's grant.
+        let logged = |action: ActionSpec| {
+            if self.log.is_some() {
+                action.requires(CAP_LOG_WRITE)
+            } else {
+                action
+            }
+        };
         Description::new("secret")
             .summary(
                 "Read (Source), store (Sink), test for (Exists) or remove (Delete) a named secret \
@@ -846,14 +919,14 @@ impl Endpoint for SecretEndpoint {
             // declares the wildcard form — "holds SOME grant under this prefix" — and the
             // exact name is checked at invoke time.
             .action(
-                ActionSpec::new(Verb::Source)
+                logged(ActionSpec::new(Verb::Source)
                     .summary("read a secret's bytes")
                     .requires("urn:cap:secret:read:*")
                     .input(name())
-                    .output("application/octet-stream"),
+                    .output("application/octet-stream"),)
             )
             .action(
-                ActionSpec::new(Verb::Sink)
+                logged(ActionSpec::new(Verb::Sink)
                     .summary("store a secret, replacing any existing item")
                     .requires("urn:cap:secret:write:*")
                     .input(name())
@@ -862,7 +935,7 @@ impl Endpoint for SecretEndpoint {
                             .summary("the secret value to store, any bytes (piped in)")
                             .class(XSD_STRING),
                     )
-                    .output("text/plain"),
+                    .output("text/plain"),)
             )
             .action(
                 ActionSpec::new(Verb::Exists)
@@ -872,14 +945,14 @@ impl Endpoint for SecretEndpoint {
                     .output("text/plain"),
             )
             .action(
-                ActionSpec::new(Verb::Delete)
+                logged(ActionSpec::new(Verb::Delete)
                     .summary(
                         "remove a secret (idempotent: an absent one answers the same); asks for \
                          presence (macOS Touch ID) after the capability check",
                     )
                     .requires("urn:cap:secret:delete:*")
                     .input(name())
-                    .output("text/plain"),
+                    .output("text/plain"),)
             )
     }
 }
@@ -1428,6 +1501,7 @@ mod tests {
             Box::new(SecretEndpoint {
                 backend: backend.clone(),
                 gate: gate.clone(),
+                log: None,
             }),
             Box::new(UnlockEndpoint { gate: gate.clone() }),
             Box::new(GenerateEndpoint {

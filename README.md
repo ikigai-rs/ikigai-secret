@@ -461,6 +461,45 @@ endpoint; before, one keyed by `secret` was silently ignored. The conformance su
   is a Touch ID prompt per delete, so a host deleting unattended injects its own gate through
   `space_with_gate`. A refused-by-capability delete never asks.
 
+## 0.7.1
+
+One ikigai-log line per secret read, write and delete (ledger #4493, `docs/storage-backends.md`
+section 10, task 8). A PATCH release: one function and three constants are added, and nothing
+that was there changes.
+
+- `logged_routed_space_with_gate(routing, gate)`: `routed_space_with_gate` with the log. Every
+  `Source`, `Sink` and `Delete` on `urn:secret:{name}` that passes its capability check writes
+  one entry through ikigai-log's `urn:log:write` (`LOG_WRITE`), class
+  `https://ikigai-rs.dev/ns/secret#Access` (`ACCESS_CLASS`), about `urn:secret:<name>`, with
+  `verb=` (`source`, `sink`, `delete`), `store=` (the store the name routes to) and `outcome=`
+  (`ok`, `not-found`, `refused` for a read-only store or a presence gate that said no, `failed`).
+  ikigai-log adds the caller's principal. Never the value, its length or a hash of it; never a
+  store's error text. `Exists`, generate, copy, reencrypt and the inspection resources write
+  nothing.
+- In that space those three verbs require ikigai-log's `urn:cap:log:write` (`CAP_LOG_WRITE`)
+  beside the name's own scope, and declare it. It is checked with the name's scope, before any
+  store is consulted, so a caller refused by either is never logged and learns nothing. The
+  sub-request to `urn:log:write` runs under `urn:cap:log:write` and the caller's principal alone.
+- When the line cannot be written, a read answers that error and never the value; a write or
+  delete says in its error whether the store did it.
+
+### What a host must grant
+
+A host that mounts `logged_routed_space_with_gate` mounts ikigai-log's space in the same kernel
+(`ikigai_log::endpoints::space`, with a clock), and grants `urn:cap:log:write` to every caller it
+grants a `urn:cap:secret:read:`, `urn:cap:secret:write:` or `urn:cap:secret:delete:` scope, with
+the caller's principal on the capability so the line names who it was. A caller without
+`urn:cap:log:write` is refused those verbs, naming the scope.
+
+### Upgrade from older versions
+
+Nothing changes until a host opts in: `space`, `space_with_gate`, `routed_space` and
+`routed_space_with_gate` are as they were, need no log grant and write no line. To turn the log
+on, mount ikigai-log, switch the call to `logged_routed_space_with_gate`, and add
+`urn:cap:log:write` to the grants above in the same step; a grant left without it is refused
+`Source`, `Sink` and `Delete` from then on. From any older release the upgrade is the 0.7.0 one,
+below, then this.
+
 ## 0.7.0
 
 Post-quantum hybrid age keys (ledger #4703, the post-quantum readiness epic): everything this

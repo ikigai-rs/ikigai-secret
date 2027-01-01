@@ -304,5 +304,11 @@ so too.
 7. **The Lua plugin** (section 7), `get` first, with a test that resolves through a test host.
 8. **An ikigai-log line per secret read, write and delete**: the name, the store, the principal,
    never the value.
+   **As built (0.7.1, ledger #4493):** opt-in by the host through
+   `logged_routed_space_with_gate`, so no host's grants change until it mounts ikigai-log. One
+   `urn:log:write` entry per `Source`, `Sink` and `Delete` past the capability check: class
+   `secret:Access` about `urn:secret:<name>`, `verb=`, `store=`, `outcome=`, and ikigai-log's
+   `principal=`. Those verbs require `urn:cap:log:write` there, checked before any store; a read
+   whose line cannot be written answers no value. Pinned by `tests/log_lines.rs`.
 9. **The Operations book:** a "Where secrets live" page with the section, the stores and the
    upgrade steps, every shell block a CI-run transcript.
