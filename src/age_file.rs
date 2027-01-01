@@ -494,6 +494,9 @@ pub struct Reencrypted {
     /// another identity, one that is not whole, one that changed while it was converted, or a
     /// failure. Each has its line; the operation is refused when any is non-zero.
     pub left: usize,
+    /// The names of the items this run rewrote (encrypted or re-sealed), in the order it wrote
+    /// them: what the logged space writes one line for (ledger #4493).
+    pub rewritten: Vec<String>,
 }
 
 impl Reencrypted {
@@ -569,6 +572,7 @@ fn reencrypt_dir(
         resealed: 0,
         already: 0,
         left: 0,
+        rewritten: Vec::new(),
     };
     if file::dir_state(dir)? == file::DirState::Empty {
         return Ok(report);
@@ -633,10 +637,12 @@ fn reencrypt_dir(
         let line = match &outcome {
             Outcome::Encrypted => {
                 report.encrypted += 1;
+                report.rewritten.push(name.clone());
                 format!("{name}: encrypted.")
             }
             Outcome::Resealed => {
                 report.resealed += 1;
+                report.rewritten.push(name.clone());
                 format!("{name}: re-sealed to the post-quantum hybrid recipient.")
             }
             Outcome::Already => {

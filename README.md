@@ -461,6 +461,72 @@ endpoint; before, one keyed by `secret` was silently ignored. The conformance su
   is a Touch ID prompt per delete, so a host deleting unattended injects its own gate through
   `space_with_gate`. A refused-by-capability delete never asks.
 
+## 0.7.1
+
+One ikigai-log line per secret read, write and delete (ledger #4493, `docs/storage-backends.md`
+section 10, task 8). A PATCH release: one function, three constants and the `Reencrypted::rewritten`
+field are added, and nothing that was there changes.
+
+- `logged_routed_space_with_gate(routing, gate)`: `routed_space_with_gate` with the log. Every
+  `Source`, `Sink` and `Delete` on `urn:secret:{name}` that passes its capability check writes
+  one entry through ikigai-log's `urn:log:write` (`LOG_WRITE`), class
+  `https://ikigai-rs.dev/ns/secret#Access` (`ACCESS_CLASS`), about `urn:secret:<name>`, with
+  `verb=` (`source`, `sink`, `delete`), `store=` (the store the name routes to) and `outcome=`
+  (`ok`, `not-found`, `refused` for a read-only store or a presence gate that said no, `failed`).
+  ikigai-log adds the caller's principal. Never the value, its length or a hash of it; never a
+  store's error text.
+- Every other way to store or read a secret in that space writes the same lines, each with
+  `operation=` so a reader can tell it from a direct call (whose line has no `operation=`):
+  - `urn:secret:generate`: one `verb=sink` line for each name it stores (`<into>` and
+    `<into>.pub`), with the store it went to, `operation=generate`. A generate that stores
+    nothing writes none.
+  - `urn:secret:store:name:{to}:copy`: one `verb=source` line for the store it read from
+    (`ok`, `not-found` or `failed`), written before the value is used, and one `verb=sink` line
+    for the store `{to}` when it writes there, `operation=copy`. A copy that finds the same value
+    already there writes nothing to `{to}`, so it has no `sink` line; its comparison read of
+    `{to}` answers no value and writes no line.
+  - `urn:secret:store:name:{store}:reencrypt`: one `verb=sink` line for each item it rewrites
+    (encrypts or re-seals), `operation=reencrypt`. An item left unchanged has no line.
+- `Exists` and the inspection resources (`urn:secret:route:…`, `urn:secret:store:…`) write
+  nothing: they answer no value and store nothing.
+- In that space `Source`, `Sink`, `Delete`, generate, copy and reencrypt all require
+  ikigai-log's `urn:cap:log:write` (`CAP_LOG_WRITE`) beside their own scopes, and declare it. It
+  is checked with those scopes, before any store is consulted, so a caller refused by either is
+  never logged and learns nothing; the refusal says that every read, write and delete here is
+  logged. The sub-request to `urn:log:write` runs under `urn:cap:log:write` and the caller's
+  principal alone.
+- When a line cannot be written, a read answers that error and never the value; a write or
+  delete says in its error whether the store did it; generate, copy and reencrypt stop there and
+  name every secret they have already stored, with its store, or say they stored nothing.
+
+### What this does not cover
+
+The lines are written by the kernel-facing space. A host that reads or writes its own secrets
+through the `Backend` trait in Rust (`Backend::get`, `RoutingBackend::get`, a store's backend
+directly), and not through a kernel request, writes no line: the log sees only what reaches
+`logged_routed_space_with_gate`. Nor do the spaces without the log (`space`, `space_with_gate`,
+`routed_space`, `routed_space_with_gate`).
+
+### What a host must grant
+
+A host that mounts `logged_routed_space_with_gate` mounts ikigai-log's space in the same kernel
+(`ikigai_log::endpoints::space`, with a clock), and grants `urn:cap:log:write` to every caller it
+grants a `urn:cap:secret:read:`, `urn:cap:secret:write:`, `urn:cap:secret:delete:` or
+`urn:cap:secret:generate` scope, with the caller's principal on the capability so the line names
+who it was. A caller without `urn:cap:log:write` is refused `Source`, `Sink`, `Delete`, generate,
+copy and reencrypt, naming the scope.
+
+### Upgrade from older versions
+
+Nothing changes until a host opts in: `space`, `space_with_gate`, `routed_space` and
+`routed_space_with_gate` are as they were, need no log grant and write no line. To turn the log
+on, mount ikigai-log, switch the call to `logged_routed_space_with_gate`, and add
+`urn:cap:log:write` to the grants above in the same step; a grant left without it is refused
+`Source`, `Sink`, `Delete`, generate, copy and reencrypt from then on. A program that builds a
+`Reencrypted` report by hand cannot (it is `#[non_exhaustive]`); one that reads it gains the
+field `rewritten`, the names of the items a run rewrote. From any older release the upgrade is the 0.7.0 one,
+below, then this.
+
 ## 0.7.0
 
 Post-quantum hybrid age keys (ledger #4703, the post-quantum readiness epic): everything this

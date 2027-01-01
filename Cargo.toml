@@ -1,6 +1,6 @@
 [package]
 name = "ikigai-secret"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
@@ -98,6 +98,10 @@ mlua = { version = "0.12", features = ["lua54", "vendored"] }
 # 0.16.0 is the release on ikigai-core 0.5 (the cascade, ledger #4638), so the test build links
 # one core; 0.13.0 added the `race` probes, which run by default.
 ikigai-conformance = "0.16.0"
+# Test-only: `tests/log_lines.rs` mounts ikigai-log's `urn:log:write` beside the logged space and
+# reads back the lines it writes (ledger #4493), as ikigai-credential's tests do. 0.16.0 is the
+# release on ikigai-core 0.5, so the test build links one core. ⚠ "0.16.0" is a CEILING too (<0.17.0).
+ikigai-log = "0.16.0"
 # Test-only: round-trip the Enclave wire-form converters (DER↔r‖s, point↔SPKI) against p256's
 # canonical encodings. A dev-dependency, so it never reaches the published crate or the wasm lib.
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
