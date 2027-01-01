@@ -518,18 +518,28 @@ pub fn routed_space_with_gate(
 /// writes one entry through ikigai-log's [`LOG_WRITE`]: class [`ACCESS_CLASS`], about
 /// `urn:secret:<name>`, with `verb=` (`source`, `sink`, `delete`), `store=` (the store the name
 /// routes to) and `outcome=` (`ok`, `not-found`, `refused`, `failed`); ikigai-log adds the
-/// caller's principal. Never the value, its length or a hash of it. `Exists` and the other
-/// resources of the space write nothing.
+/// caller's principal. Never the value, its length or a hash of it.
 ///
-/// Those three verbs then require ikigai-log's [`CAP_LOG_WRITE`] beside the name's own scope, and
-/// declare it. It is checked with that scope, before any store is consulted, so a caller
-/// without it learns nothing and nothing is logged; the sub-request runs under that scope and
-/// the caller's principal alone. So a host that mounts this space mounts ikigai-log's space
-/// too, and grants `urn:cap:log:write` to every holder of a `urn:cap:secret:read:`, `write:` or
-/// `delete:` scope.
+/// Every other way to store or read a secret here writes the same lines, each with
+/// `operation=` (a direct call's line has none): `urn:secret:generate` one `verb=sink` line per
+/// name it stores, `operation=generate`; a store's `copy` one `verb=source` line for the store
+/// it read from and one `verb=sink` line for the store it wrote to, `operation=copy`; a store's
+/// `reencrypt` one `verb=sink` line per item it rewrites, `operation=reencrypt`. `Exists` and
+/// the inspection resources write nothing: they answer no value and store nothing.
+///
+/// `Source`, `Sink`, `Delete`, generate, copy and reencrypt then require ikigai-log's
+/// [`CAP_LOG_WRITE`] beside their own scopes, and declare it. It is checked with those scopes,
+/// before any store is consulted, so a caller without it learns nothing and nothing is logged;
+/// the sub-request runs under that scope and the caller's principal alone. So a host that
+/// mounts this space mounts ikigai-log's space too, and grants `urn:cap:log:write` to every
+/// holder of a `urn:cap:secret:read:`, `write:`, `delete:` or `generate` scope.
 ///
 /// When the entry cannot be written, a read answers that error and never the value (no read
-/// goes unlogged); a write or delete that already happened says so in its error.
+/// goes unlogged); a write or delete that already happened says so in its error; generate, copy
+/// and reencrypt stop and name every secret they have already stored, or say they stored none.
+///
+/// ⚠ Only requests through the kernel are logged: a host that reads its own secrets through the
+/// [`Backend`] in Rust writes no line.
 pub fn logged_routed_space_with_gate(
     routing: Arc<RoutingBackend>,
     gate: Arc<dyn PresenceGate>,
@@ -560,11 +570,12 @@ fn secret_space(
                 backend: Arc::clone(&backend),
                 gate: Arc::clone(&gate),
                 inspect: routing.is_some(),
+                log: log.clone(),
             },
         );
     if let Some(routing) = routing {
         // The store operations first: `urn:secret:store:name:{store}` would take their names.
-        space = ops::bind(space, Arc::clone(&routing), Arc::clone(&gate));
+        space = ops::bind(space, Arc::clone(&routing), Arc::clone(&gate), logged);
         space = inspect::bind(space, routing);
     }
     space.bind(
@@ -749,10 +760,8 @@ impl SecretEndpoint {
         if !inv.capability.allows(scope) {
             return Err(Error::Denied(format!("{doing} requires `{scope}`").into()));
         }
-        if self.log.is_some() && !inv.capability.allows(CAP_LOG_WRITE) {
-            return Err(Error::Denied(
-                format!("{doing} requires `{CAP_LOG_WRITE}` too: every read, write and delete here is logged").into(),
-            ));
+        if self.log.is_some() {
+            log::require_grant(inv, &doing)?;
         }
         Ok(())
     }
@@ -1007,6 +1016,10 @@ struct GenerateEndpoint {
     gate: Arc<dyn PresenceGate>,
     /// Whether the inspection resources share the space, so their names are reserved too.
     inspect: bool,
+    /// Set in the logged space ([`logged_routed_space_with_gate`]): the routes, which say the
+    /// store each line names. Generate then also requires [`CAP_LOG_WRITE`] and writes one
+    /// `verb=sink operation=generate` line for each name it stores.
+    log: Option<Arc<RoutingBackend>>,
 }
 
 impl GenerateEndpoint {
@@ -1016,22 +1029,34 @@ impl GenerateEndpoint {
     /// a public half whose private half the other had overwritten). A failure can never leave
     /// half of it: if the public half cannot be created, the private half is removed again (it
     /// was created here, so removing it loses nothing).
+    ///
+    /// `stored` is set to the names left holding a secret: both, none, or the private half
+    /// alone when it could not be removed again (what the log lines are written for).
     fn store_pair(
         &self,
         key: &str,
         public: &str,
         private: &[u8],
         public_half: &[u8],
+        stored: &mut Vec<String>,
     ) -> Result<()> {
         if !self.backend.create(key, private)? {
             return Err(already_holds(key));
         }
+        stored.push(key.to_owned());
         let failure = match self.backend.create(public, public_half) {
-            Ok(true) => return Ok(()),
+            Ok(true) => {
+                stored.push(public.to_owned());
+                return Ok(());
+            }
             Ok(false) => already_holds(public),
             Err(e) => e,
         };
-        Err(match self.backend.delete(key) {
+        let undone = self.backend.delete(key);
+        if undone.is_ok() {
+            stored.clear();
+        }
+        Err(match undone {
             // Taken meanwhile: the same answer the up-front check gives.
             Ok(()) if matches!(failure, Error::InvalidArgument { .. }) => failure,
             Ok(()) => Error::Endpoint(format!(
@@ -1045,6 +1070,19 @@ impl GenerateEndpoint {
             )),
         })
     }
+}
+
+/// Each of `names` with the store it routes to, for an error that says what is stored where.
+fn stored_in(routing: &RoutingBackend, names: &[String]) -> Vec<(String, String)> {
+    names
+        .iter()
+        .map(|name| {
+            (
+                name.clone(),
+                routing.config().route_for(name).store.to_owned(),
+            )
+        })
+        .collect()
 }
 
 /// Generate's refusal of a name that already holds a secret.
@@ -1129,6 +1167,10 @@ impl Endpoint for GenerateEndpoint {
                 ));
             }
         }
+        // In the logged space, the log grant with the others, before any store is asked.
+        if self.log.is_some() {
+            log::require_grant(inv, &format!("generate into `{key}`"))?;
+        }
         // A store that takes no writes refuses either name before the prompt.
         for name in [&key, &public] {
             self.backend.accepts_writes(name)?;
@@ -1158,7 +1200,24 @@ impl Endpoint for GenerateEndpoint {
             let (identity, recipient) = generate_age();
             (identity, recipient, "text/plain")
         };
-        self.store_pair(&key, &public, private.as_bytes(), public_half.as_bytes())?;
+        let mut stored = Vec::new();
+        let result = self.store_pair(
+            &key,
+            &public,
+            private.as_bytes(),
+            public_half.as_bytes(),
+            &mut stored,
+        );
+        // One line for each name it stored, with the store it went to; a generate that stored
+        // nothing writes none. A line that cannot be written answers an error naming what is
+        // stored, never the public half.
+        if let Some(routing) = &self.log {
+            let already = stored_in(routing, &stored);
+            for (name, store) in &already {
+                log::write_for(inv, "generate", name, Verb::Sink, store, "ok", &already).await?;
+            }
+        }
+        result?;
         Ok(Representation::new(
             ReprType::new(media_type),
             public_half.into_bytes(),
@@ -1170,7 +1229,7 @@ impl Endpoint for GenerateEndpoint {
     }
 
     fn describe(&self) -> Description {
-        Description::new("secret-generate")
+        let description = Description::new("secret-generate")
             .summary(
                 "Mint a keypair into the keystore: an Ed25519 signing key (`type=ed25519`, the \
                  default; PKCS8-PEM private, SPKI-PEM public, read by ikigai-sign) or an `age` \
@@ -1186,7 +1245,14 @@ impl Endpoint for GenerateEndpoint {
             .requires("urn:cap:secret:generate")
             // Parameterized by name, so declared as the wildcard floor; the exact
             // `<into>` and `<into>.pub` scopes are checked at invoke time.
-            .requires("urn:cap:secret:write:*")
+            .requires("urn:cap:secret:write:*");
+        // In the logged space, generate writes a log line for each name it stores.
+        let description = if self.log.is_some() {
+            description.requires(CAP_LOG_WRITE)
+        } else {
+            description
+        };
+        description
             .input(
                 ArgSpec::new("into")
                     .summary(
@@ -1508,6 +1574,7 @@ mod tests {
                 backend,
                 gate,
                 inspect: false,
+                log: None,
             }),
         ];
         let names: Vec<(String, String)> = endpoints

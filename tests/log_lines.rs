@@ -9,6 +9,7 @@
 //! [store.local]    kind = "file"
 //! [store.team]     kind = "file"                 # route `team.*`
 //! [store.archive]  kind = "file", write = false  # route `old.*`
+//! [store.vault]    kind = "age-file"             # route `vault.*`
 //! ```
 //!
 //! beside ikigai-log's space, its lines captured in memory, under a fixed clock.
@@ -21,6 +22,12 @@
 //!   missing included.
 //! - [`a_read_whose_line_cannot_be_written_answers_no_value`].
 //! - [`exists_and_the_unlogged_space_write_nothing_and_need_no_log_grant`].
+//! - The operations (second round): [`generate_logs_a_sink_line_for_each_name_it_stores`],
+//!   [`copy_logs_the_read_and_the_write_each_in_its_store`],
+//!   [`reencrypt_logs_a_sink_line_for_each_item_it_rewrites`], each also refused without the
+//!   log grant before any store is asked, with no line and nothing stored; and
+//!   [`an_operation_whose_line_cannot_be_written_says_what_is_stored`];
+//!   [`the_operations_declare_the_log_grant_in_the_logged_space_alone`].
 
 #![cfg(unix)]
 
@@ -32,8 +39,9 @@ use ikigai_core::{
     ArgRef, Capability, Error, Fallback, FixedClock, Iri, Kernel, Request, Space, Verb,
 };
 use ikigai_secret::{
-    logged_routed_space_with_gate, routed_space_with_gate, Backend, FileBackend, RoutingBackend,
-    SecretConfig, SecretSection, ACCESS_CLASS, CAP_LOG_WRITE,
+    logged_routed_space_with_gate, routed_space_with_gate, AgeFileBackend, Backend, FileBackend,
+    RoutingBackend, SecretConfig, SecretSection, X25519Keys, ACCESS_CLASS, AGE_HEADER,
+    CAP_LOG_WRITE,
 };
 
 const SECTION: &str = r#"
@@ -52,6 +60,11 @@ kind = "file"
 path = "/never/archive"
 write = false
 
+[store.vault]
+kind = "age-file"
+path = "/never/vault"
+identity = "file:/never/vault.key"
+
 [[route]]
 match = "team.*"
 store = "team"
@@ -59,6 +72,10 @@ store = "team"
 [[route]]
 match = "old.*"
 store = "archive"
+
+[[route]]
+match = "vault.*"
+store = "vault"
 "#;
 
 /// Who calls in these tests: the principal ikigai-log attributes each line to.
@@ -73,30 +90,33 @@ struct World {
     kernel: Kernel,
     lines: Arc<Mutex<Vec<String>>>,
     stores: BTreeMap<String, Arc<dyn Backend>>,
-    _dirs: Vec<tempfile::TempDir>,
+    dirs: BTreeMap<String, tempfile::TempDir>,
 }
 
-/// The routing backend, its stores by name, and their directories (kept alive).
+/// The routing backend, its stores by name, and their directories by store (kept alive).
 type Routed = (
     Arc<RoutingBackend>,
     BTreeMap<String, Arc<dyn Backend>>,
-    Vec<tempfile::TempDir>,
+    BTreeMap<String, tempfile::TempDir>,
 );
 
 fn routing() -> Routed {
     let section: SecretSection = toml::from_str(SECTION).unwrap();
     let config = SecretConfig::from_section(Some(&section), None).unwrap();
     let mut backends: BTreeMap<String, Arc<dyn Backend>> = BTreeMap::new();
-    let mut dirs = Vec::new();
+    let mut dirs = BTreeMap::new();
     for spec in config.stores() {
         let dir = tempfile::tempdir().unwrap();
         // The file store refuses a directory its group can write, whatever the umask.
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        backends.insert(
-            spec.name().to_string(),
-            Arc::new(FileBackend::new(dir.path())),
-        );
-        dirs.push(dir);
+        let backend: Arc<dyn Backend> = if spec.name() == "vault" {
+            let keys = X25519Keys::new(&X25519Keys::new_identity_text(), &[]).unwrap();
+            Arc::new(AgeFileBackend::new(dir.path(), Arc::new(keys)))
+        } else {
+            Arc::new(FileBackend::new(dir.path()))
+        };
+        backends.insert(spec.name().to_string(), backend);
+        dirs.insert(spec.name().to_string(), dir);
     }
     let routing = Arc::new(RoutingBackend::with_stores(config, backends.clone()).unwrap());
     (routing, backends, dirs)
@@ -135,7 +155,7 @@ fn world(with_log: bool) -> World {
         kernel,
         lines,
         stores,
-        _dirs: dirs,
+        dirs,
     }
 }
 
@@ -157,6 +177,21 @@ impl World {
             .filter(|line| line.contains(ACCESS_CLASS))
             .cloned()
             .collect()
+    }
+
+    /// Any request, its inline arguments given by name.
+    fn issue(
+        &self,
+        verb: Verb,
+        iri: &str,
+        args: &[(&str, &[u8])],
+        cap: &Capability,
+    ) -> ikigai_core::Result<Vec<u8>> {
+        let mut request = Request::new(verb, Iri::parse(iri).unwrap());
+        for (name, value) in args {
+            request = request.with_arg(*name, ArgRef::Inline(value.to_vec()));
+        }
+        futures::executor::block_on(self.kernel.issue(request, cap)).map(|r| r.bytes)
     }
 
     fn everything(&self) -> String {
@@ -223,6 +258,10 @@ fn each_read_write_and_delete_is_one_line_naming_the_secret_store_verb_outcome_a
     assert_line(&lines[3], "team.zoom", "source", "team", "not-found");
     assert_line(&lines[4], "plain", "sink", "local", "ok");
     assert_line(&lines[5], "old.key", "sink", "archive", "refused");
+    // A direct call's line names no operation.
+    for line in &lines {
+        assert!(!line.contains("operation="), "{line}");
+    }
 }
 
 #[test]
@@ -338,4 +377,251 @@ fn exists_and_the_unlogged_space_write_nothing_and_need_no_log_grant() {
         .unwrap()
         .bytes;
     assert_eq!(bytes, VALUE);
+}
+
+// =====================================================================================
+// The operations that store or read a secret: generate, copy, reencrypt (second round).
+// =====================================================================================
+
+/// `scopes` and, when `log`, the log grant, under the operator's principal.
+fn scoped(scopes: &[String], log: bool) -> Capability {
+    let mut all = scopes.to_vec();
+    if log {
+        all.push(CAP_LOG_WRITE.to_string());
+    }
+    Capability::scoped(all).with_principal(OPERATOR).unwrap()
+}
+
+/// `line` carries `operation=<operation>`.
+fn assert_operation(line: &str, operation: &str) {
+    let field = format!("operation={operation}");
+    assert!(line.split(' ').any(|f| f == field), "{field} in {line}");
+}
+
+/// No run of `len` bytes of `secret` (as text) appears anywhere in `log`.
+fn assert_absent(log: &str, secret: &[u8], len: usize) {
+    let secret = String::from_utf8_lossy(secret);
+    let chars: Vec<char> = secret.chars().collect();
+    for start in 0..=chars.len().saturating_sub(len) {
+        let run: String = chars[start..(start + len).min(chars.len())]
+            .iter()
+            .collect();
+        assert!(!log.contains(&run), "`{run}` of a value in {log}");
+    }
+}
+
+/// The refusal names the log grant, so a host learns what to grant.
+fn assert_refused_for_the_log(answer: ikigai_core::Result<Vec<u8>>) {
+    let refused = answer.unwrap_err();
+    assert!(matches!(refused, Error::Denied(_)), "{refused:?}");
+    assert!(refused.to_string().contains(CAP_LOG_WRITE), "{refused}");
+}
+
+fn generate_grants() -> Vec<String> {
+    vec![
+        "urn:cap:secret:generate".to_string(),
+        "urn:cap:secret:write:team.k".to_string(),
+        "urn:cap:secret:write:team.k.pub".to_string(),
+    ]
+}
+
+#[test]
+fn generate_logs_a_sink_line_for_each_name_it_stores() {
+    // Without the log grant: refused with the other grants, before any store is asked.
+    let world = world(true);
+    let generate = |cap: &Capability| {
+        world.issue(
+            Verb::Source,
+            "urn:secret:generate",
+            &[("into", b"team.k"), ("type", b"age")],
+            cap,
+        )
+    };
+    assert_refused_for_the_log(generate(&scoped(&generate_grants(), false)));
+    assert!(world.access().is_empty(), "{}", world.everything());
+    assert!(!world.stores["team"].exists("team.k").unwrap());
+    assert!(!world.stores["team"].exists("team.k.pub").unwrap());
+
+    // With it: both halves stored, one line each, naming the store it went to.
+    let public = generate(&scoped(&generate_grants(), true)).unwrap();
+    let lines = world.access();
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert_line(&lines[0], "team.k", "sink", "team", "ok");
+    assert_line(&lines[1], "team.k.pub", "sink", "team", "ok");
+    for line in &lines {
+        assert_operation(line, "generate");
+    }
+    // Neither half's bytes reach the log.
+    let private = world.stores["team"].get("team.k").unwrap().unwrap();
+    let log = world.everything();
+    assert_absent(&log, &private, 12);
+    assert_absent(&log, &public, 12);
+}
+
+#[test]
+fn copy_logs_the_read_and_the_write_each_in_its_store() {
+    let world = world(true);
+    world.stores["local"].set("team.zoom", VALUE).unwrap();
+    let grants = vec![
+        "urn:cap:secret:read:team.zoom".to_string(),
+        "urn:cap:secret:write:team.zoom".to_string(),
+    ];
+    let copy = |cap: &Capability| {
+        world.issue(
+            Verb::Sink,
+            "urn:secret:store:name:team:copy",
+            &[("from", b"local"), ("name", b"team.zoom")],
+            cap,
+        )
+    };
+    assert_refused_for_the_log(copy(&scoped(&grants, false)));
+    assert!(world.access().is_empty(), "{}", world.everything());
+    assert!(!world.stores["team"].exists("team.zoom").unwrap());
+
+    copy(&scoped(&grants, true)).unwrap();
+    assert_eq!(
+        world.stores["team"].get("team.zoom").unwrap().unwrap(),
+        VALUE
+    );
+    let lines = world.access();
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert_line(&lines[0], "team.zoom", "source", "local", "ok");
+    assert_line(&lines[1], "team.zoom", "sink", "team", "ok");
+    for line in &lines {
+        assert_operation(line, "copy");
+    }
+    // A source that holds no such name: the read's line says so, and nothing is written.
+    let missing = vec![
+        "urn:cap:secret:read:team.gone".to_string(),
+        "urn:cap:secret:write:team.gone".to_string(),
+    ];
+    let gone = world.issue(
+        Verb::Sink,
+        "urn:secret:store:name:team:copy",
+        &[("from", b"local"), ("name", b"team.gone")],
+        &scoped(&missing, true),
+    );
+    assert!(matches!(gone, Err(Error::NotFound(_))), "{gone:?}");
+    let lines = world.access();
+    assert_eq!(lines.len(), 3, "{lines:#?}");
+    assert_line(&lines[2], "team.gone", "source", "local", "not-found");
+    assert_operation(&lines[2], "copy");
+    assert_absent(&world.everything(), VALUE, 6);
+}
+
+#[test]
+fn reencrypt_logs_a_sink_line_for_each_item_it_rewrites() {
+    let world = world(true);
+    // Two plaintext items, as a `file` store wrote them before the store became age-file.
+    let plain = FileBackend::new(world.dirs["vault"].path());
+    plain.set("vault.a", VALUE).unwrap();
+    plain.set("vault.b", b"second-value-4493").unwrap();
+    let grants = vec![
+        "urn:cap:secret:write:vault.a".to_string(),
+        "urn:cap:secret:write:vault.b".to_string(),
+    ];
+    let reencrypt = |cap: &Capability| {
+        world.issue(
+            Verb::Sink,
+            "urn:secret:store:name:vault:reencrypt",
+            &[],
+            cap,
+        )
+    };
+    assert_refused_for_the_log(reencrypt(&scoped(&grants, false)));
+    assert!(world.access().is_empty(), "{}", world.everything());
+    assert_eq!(plain.get("vault.a").unwrap().unwrap(), VALUE);
+
+    reencrypt(&scoped(&grants, true)).unwrap();
+    assert!(plain
+        .get("vault.a")
+        .unwrap()
+        .unwrap()
+        .starts_with(AGE_HEADER));
+    let lines = world.access();
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert_line(&lines[0], "vault.a", "sink", "vault", "ok");
+    assert_line(&lines[1], "vault.b", "sink", "vault", "ok");
+    for line in &lines {
+        assert_operation(line, "reencrypt");
+    }
+    // A second run rewrites nothing, so it writes no line.
+    reencrypt(&scoped(&grants, true)).unwrap();
+    assert_eq!(world.access().len(), 2, "{}", world.everything());
+    let log = world.everything();
+    assert_absent(&log, VALUE, 6);
+    assert_absent(&log, b"second-value-4493", 6);
+}
+
+#[test]
+fn an_operation_whose_line_cannot_be_written_says_what_is_stored() {
+    // No ikigai-log mounted: the stores are asked, but no line has anywhere to go.
+    let world = world(false);
+    let generated = world
+        .issue(
+            Verb::Source,
+            "urn:secret:generate",
+            &[("into", b"team.k"), ("type", b"age")],
+            &scoped(&generate_grants(), true),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(generated.contains("urn:log:write"), "{generated}");
+    assert!(
+        generated
+            .contains("already stored `team.k` in the store team, `team.k.pub` in the store team"),
+        "{generated}"
+    );
+    assert!(!generated.contains("age1"), "no public half in {generated}");
+
+    // A copy whose read cannot be logged stores nothing, and says so.
+    world.stores["local"].set("team.zoom", VALUE).unwrap();
+    let grants = vec![
+        "urn:cap:secret:read:team.zoom".to_string(),
+        "urn:cap:secret:write:team.zoom".to_string(),
+    ];
+    let copied = world
+        .issue(
+            Verb::Sink,
+            "urn:secret:store:name:team:copy",
+            &[("from", b"local"), ("name", b"team.zoom")],
+            &scoped(&grants, true),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(copied.contains("It has stored nothing."), "{copied}");
+    assert!(!world.stores["team"].exists("team.zoom").unwrap());
+}
+
+#[test]
+fn the_operations_declare_the_log_grant_in_the_logged_space_alone() {
+    let logged = world(true);
+    let (routing, _stores, _dirs) = routing();
+    let plain = Kernel::new(Arc::new(routed_space_with_gate(
+        routing,
+        Arc::new(|_: &str| Ok(())),
+    )));
+    for (pattern, verb) in [
+        ("urn:secret:generate", Verb::Source),
+        ("urn:secret:store:name:{to}:copy", Verb::Sink),
+        ("urn:secret:store:name:{store}:reencrypt", Verb::Sink),
+    ] {
+        let declared = logged
+            .kernel
+            .describe_pattern(pattern)
+            .unwrap_or_else(|| panic!("{pattern} describes itself"))
+            .required_scopes(verb);
+        assert!(
+            declared.iter().any(|s| s == CAP_LOG_WRITE),
+            "{pattern}: {declared:?}"
+        );
+        let declared = plain
+            .describe_pattern(pattern)
+            .unwrap()
+            .required_scopes(verb);
+        assert!(
+            !declared.iter().any(|s| s == CAP_LOG_WRITE),
+            "{pattern}: {declared:?}"
+        );
+    }
 }

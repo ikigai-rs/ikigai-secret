@@ -9,6 +9,10 @@
 //! length, nor a hash of it: the entry is built from the name, the verb, the store and the
 //! outcome alone, before the value is looked at.
 //!
+//! The operations that store or read a secret in that space (`urn:secret:generate`, a store's
+//! `copy` and `reencrypt`) write the same lines, one per secret they store or read, each with
+//! `operation=` naming the operation; a direct call's line has no `operation=` field.
+//!
 //! A call refused by a capability writes nothing here: it never reached the store.
 
 use ikigai_core::{ArgRef, Error, Invocation, Iri, Request, Result, Verb, PRINCIPAL_SCOPE_PREFIX};
@@ -47,8 +51,9 @@ fn verb_field(verb: Verb) -> &'static str {
     }
 }
 
-/// Write the one entry for `verb` on the secret `name`, answered by `store` with `outcome`.
-/// Nothing in the entry is derived from a value: its arguments are all it sees.
+/// Write the one entry for `verb` on the secret `name`, answered by `store` with `outcome`, by a
+/// direct call on `urn:secret:{name}` (no `operation=` field). Nothing in the entry is derived
+/// from a value: its arguments are all it sees.
 pub(crate) async fn write(
     inv: &Invocation<'_>,
     name: &str,
@@ -56,19 +61,8 @@ pub(crate) async fn write(
     store: &str,
     outcome: &str,
 ) -> Result<()> {
-    let subject = format!("urn:secret:{name}");
-    let fields = format!("verb={} store={store} outcome={outcome}", verb_field(verb));
-    let request = Request::new(Verb::Sink, Iri::parse(LOG_WRITE).expect("a fixed IRI"))
-        .with_arg("class", ArgRef::Inline(ACCESS_CLASS.as_bytes().to_vec()))
-        .with_arg("subject", ArgRef::Inline(subject.into_bytes()))
-        .with_arg("fields", ArgRef::Inline(fields.into_bytes()));
-    let mut scopes = vec![CAP_LOG_WRITE.to_owned()];
-    if let Some(principal) = inv.capability.principal() {
-        scopes.push(format!("{PRINCIPAL_SCOPE_PREFIX}{principal}"));
-    }
-    inv.issue_attenuated(request, scopes)
+    append(inv, name, verb, store, outcome, None)
         .await
-        .map(|_| ())
         .map_err(|e| {
             // A read answers no value without its line; a write or delete has happened.
             let done = match (verb, outcome) {
@@ -81,4 +75,75 @@ pub(crate) async fn write(
                 verb_field(verb)
             ))
         })
+}
+
+/// Write the one entry for `verb` on the secret `name` done by `operation` (`generate`, `copy`
+/// or `reencrypt`), which the entry carries as `operation=`. When it cannot be written, the
+/// error names every secret the operation has already stored (`stored`, each with its store),
+/// or says that it stored none; the operation then goes no further.
+pub(crate) async fn write_for(
+    inv: &Invocation<'_>,
+    operation: &str,
+    name: &str,
+    verb: Verb,
+    store: &str,
+    outcome: &str,
+    stored: &[(String, String)],
+) -> Result<()> {
+    append(inv, name, verb, store, outcome, Some(operation))
+        .await
+        .map_err(|e| {
+            let done = if stored.is_empty() {
+                "It has stored nothing.".to_string()
+            } else {
+                let names: Vec<String> = stored
+                    .iter()
+                    .map(|(name, store)| format!("`{name}` in the store {store}"))
+                    .collect();
+                format!("It has already stored {}.", names.join(", "))
+            };
+            Error::Endpoint(format!(
+                "{operation} stopped: the {LOG_WRITE} entry for the {} of secret `{name}` \
+                 failed ({e}). {done}",
+                verb_field(verb)
+            ))
+        })
+}
+
+/// The sub-request to [`LOG_WRITE`], under [`CAP_LOG_WRITE`] and the caller's principal alone.
+async fn append(
+    inv: &Invocation<'_>,
+    name: &str,
+    verb: Verb,
+    store: &str,
+    outcome: &str,
+    operation: Option<&str>,
+) -> Result<()> {
+    let subject = format!("urn:secret:{name}");
+    let mut fields = format!("verb={} store={store} outcome={outcome}", verb_field(verb));
+    if let Some(operation) = operation {
+        fields.push_str(&format!(" operation={operation}"));
+    }
+    let request = Request::new(Verb::Sink, Iri::parse(LOG_WRITE).expect("a fixed IRI"))
+        .with_arg("class", ArgRef::Inline(ACCESS_CLASS.as_bytes().to_vec()))
+        .with_arg("subject", ArgRef::Inline(subject.into_bytes()))
+        .with_arg("fields", ArgRef::Inline(fields.into_bytes()));
+    let mut scopes = vec![CAP_LOG_WRITE.to_owned()];
+    if let Some(principal) = inv.capability.principal() {
+        scopes.push(format!("{PRINCIPAL_SCOPE_PREFIX}{principal}"));
+    }
+    inv.issue_attenuated(request, scopes).await.map(|_| ())
+}
+
+/// The refusal of a caller without [`CAP_LOG_WRITE`] in the logged space, `doing` what it asked.
+pub(crate) fn require_grant(inv: &Invocation<'_>, doing: &str) -> Result<()> {
+    if inv.capability.allows(CAP_LOG_WRITE) {
+        return Ok(());
+    }
+    Err(Error::Denied(
+        format!(
+            "{doing} requires `{CAP_LOG_WRITE}` too: every read, write and delete here is logged"
+        )
+        .into(),
+    ))
 }

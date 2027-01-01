@@ -308,7 +308,11 @@ so too.
    `logged_routed_space_with_gate`, so no host's grants change until it mounts ikigai-log. One
    `urn:log:write` entry per `Source`, `Sink` and `Delete` past the capability check: class
    `secret:Access` about `urn:secret:<name>`, `verb=`, `store=`, `outcome=`, and ikigai-log's
-   `principal=`. Those verbs require `urn:cap:log:write` there, checked before any store; a read
-   whose line cannot be written answers no value. Pinned by `tests/log_lines.rs`.
+   `principal=`. Generate, copy and reencrypt write the same lines, one per secret they store or
+   read, with `operation=generate`, `copy` or `reencrypt`; `Exists` and the inspection resources
+   write nothing. All six require `urn:cap:log:write` there, checked before any store; a read
+   whose line cannot be written answers no value, and an operation whose line cannot be written
+   names what it has already stored. A host reading through the `Backend` in Rust, not the
+   kernel, writes no line. Pinned by `tests/log_lines.rs`.
 9. **The Operations book:** a "Where secrets live" page with the section, the stores and the
    upgrade steps, every shell block a CI-run transcript.

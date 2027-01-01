@@ -8,6 +8,11 @@
 //!
 //! Each is a Sink, never cacheable, and answers `text/plain` in sentences with no value. Every
 //! capability check and the presence gate come before any store is asked anything.
+//!
+//! In the logged space ([`logged_routed_space_with_gate`](crate::logged_routed_space_with_gate))
+//! each also requires and declares [`CAP_LOG_WRITE`], checked with its other grants, and writes
+//! one ikigai-log line per secret it reads or stores, with `operation=copy` or
+//! `operation=reencrypt` (ledger #4493).
 
 use std::sync::Arc;
 
@@ -17,6 +22,7 @@ use ikigai_core::{
     ReprType, Representation, Result, UriTemplate, Verb,
 };
 
+use crate::log::{self, CAP_LOG_WRITE};
 use crate::store::{RoutingBackend, StoreKind};
 use crate::{refuse_deny_shaped, PresenceGate, XSD_STRING};
 
@@ -33,10 +39,12 @@ pub const COPY_TEMPLATE: &str = "urn:secret:store:name:{to}:copy";
 
 /// Bind the store operations into `space`, ahead of whatever is bound after them (the inspection
 /// resource `urn:secret:store:name:{store}` would otherwise take their names).
+/// `logged` in the logged space: each then requires [`CAP_LOG_WRITE`] and writes its lines.
 pub(crate) fn bind(
     space: EndpointSpace,
     routing: Arc<RoutingBackend>,
     gate: Arc<dyn PresenceGate>,
+    logged: bool,
 ) -> EndpointSpace {
     space
         .bind(
@@ -44,18 +52,34 @@ pub(crate) fn bind(
             Reencrypt {
                 routing: Arc::clone(&routing),
                 gate: Arc::clone(&gate),
+                logged,
             },
         )
         .bind(
             UriTemplate::parse(COPY_TEMPLATE).expect("valid template"),
-            Copy { routing, gate },
+            Copy {
+                routing,
+                gate,
+                logged,
+            },
         )
+}
+
+/// In the logged space, an action that also requires [`CAP_LOG_WRITE`].
+fn declare_log(action: ActionSpec, logged: bool) -> ActionSpec {
+    if logged {
+        action.requires(CAP_LOG_WRITE)
+    } else {
+        action
+    }
 }
 
 /// The reencrypt operation.
 struct Reencrypt {
     routing: Arc<RoutingBackend>,
     gate: Arc<dyn PresenceGate>,
+    /// In the logged space: one `verb=sink operation=reencrypt` line per item rewritten.
+    logged: bool,
 }
 
 #[async_trait]
@@ -71,6 +95,10 @@ impl Endpoint for Reencrypt {
             .get("store")
             .map(|s| s.to_string())
             .ok_or_else(|| Error::MissingArgument("store".into()))?;
+        // In the logged space, the log grant before the configuration or any store is asked.
+        if self.logged {
+            log::require_grant(inv, &format!("reencrypting the store {store}"))?;
+        }
         // The kernel enforced the declared `urn:cap:secret:write:*` floor; each item's own write
         // scope is checked below, item by item, and an item it does not allow is never read.
         let config = self.routing.config();
@@ -103,6 +131,19 @@ impl Endpoint for Reencrypt {
                 .allows(&format!("urn:cap:secret:write:{name}"))
         };
         let report = backend.reencrypt(&may_write)?;
+        // One line per item rewritten, each in this store, before the answer; a line that cannot
+        // be written answers an error naming every item already rewritten.
+        if self.logged {
+            let rewritten: Vec<(String, String)> = report
+                .rewritten
+                .iter()
+                .map(|name| (name.clone(), store.clone()))
+                .collect();
+            for (name, _) in &rewritten {
+                log::write_for(inv, "reencrypt", name, Verb::Sink, &store, "ok", &rewritten)
+                    .await?;
+            }
+        }
         if !report.complete() {
             return Err(Error::Endpoint(report.to_string()));
         }
@@ -131,13 +172,14 @@ impl Endpoint for Reencrypt {
             )
             .input(store_arg())
             .output("text/plain")
-            .action(
+            .action(declare_log(
                 ActionSpec::new(Verb::Sink)
                     .summary("encrypt one age-file store's plaintext items in place")
                     .requires("urn:cap:secret:write:*")
                     .input(store_arg())
                     .output("text/plain"),
-            )
+                self.logged,
+            ))
     }
 }
 
@@ -153,6 +195,9 @@ fn store_arg() -> ArgSpec {
 struct Copy {
     routing: Arc<RoutingBackend>,
     gate: Arc<dyn PresenceGate>,
+    /// In the logged space: a `verb=source operation=copy` line for the store read, and a
+    /// `verb=sink operation=copy` line for the store written when it is written.
+    logged: bool,
 }
 
 /// The secret name a copy is asked for: `name=`, or the piped `content` (one name, a trailing
@@ -178,6 +223,28 @@ fn copy_name(inv: &Invocation<'_>) -> Result<String> {
                 .into(),
         }),
         (None, None) => Err(Error::MissingArgument("name".into())),
+    }
+}
+
+impl Copy {
+    /// In the logged space, the line for the write of `name` into the store `to`, with
+    /// `written`'s outcome; when it cannot be written, the error says whether `name` is stored.
+    async fn log_write(
+        &self,
+        inv: &Invocation<'_>,
+        name: &str,
+        to: &str,
+        written: &Result<()>,
+    ) -> Result<()> {
+        if !self.logged {
+            return Ok(());
+        }
+        let stored = match written {
+            Ok(()) => vec![(name.to_owned(), to.to_owned())],
+            Err(_) => Vec::new(),
+        };
+        let outcome = log::outcome(written);
+        log::write_for(inv, "copy", name, Verb::Sink, to, outcome, &stored).await
     }
 }
 
@@ -212,6 +279,10 @@ impl Endpoint for Copy {
                     .into(),
                 ));
             }
+        }
+        // In the logged space, the log grant with the name's, before any store is asked.
+        if self.logged {
+            log::require_grant(inv, &format!("copying `{name}`"))?;
         }
         let from = inv.inline_str("from")?.to_string();
         let replace = if inv.request.args.contains_key("replace") {
@@ -284,11 +355,19 @@ impl Endpoint for Copy {
         self.gate.require(&format!(
             "Copy secret {name} from the store {from} to the store {to}"
         ))?;
-        let value = out_of.get(&name)?.ok_or_else(|| {
-            Error::NotFound(format!(
-                "the store {from} holds no secret `{name}`, so nothing was copied"
-            ))
-        })?;
+        let read = out_of.get(&name).and_then(|value| {
+            value.ok_or_else(|| {
+                Error::NotFound(format!(
+                    "the store {from} holds no secret `{name}`, so nothing was copied"
+                ))
+            })
+        });
+        // The read's line before its value is used: a value is never copied unlogged.
+        if self.logged {
+            let outcome = log::outcome(&read);
+            log::write_for(inv, "copy", &name, Verb::Source, &from, outcome, &[]).await?;
+        }
+        let value = read?;
         // What the target holds: `None` when it cannot be read and `replace` was asked for,
         // since replacing does not need to read what is there (which may be what is wrong).
         let held = match into.get(&name) {
@@ -308,14 +387,23 @@ impl Endpoint for Copy {
                 )))
             }
             Some(Some(_)) | None => {
-                into.replace(&name, &value)?;
+                let written = into.replace(&name, &value);
+                self.log_write(inv, &name, &to, &written).await?;
+                written?;
                 format!(
                     "Replaced `{name}` in the store {to} with the value from the store {from}. \
                      The store {from} still holds it."
                 )
             }
             Some(None) => {
-                if !into.create(&name, &value)? {
+                let created = into.create(&name, &value);
+                let written = match &created {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(Error::Conflict("taken meanwhile".into())),
+                    Err(_) => Err(Error::Endpoint("failed".into())),
+                };
+                self.log_write(inv, &name, &to, &written).await?;
+                if !created? {
                     return Err(Error::Conflict(format!(
                         "`{name}` was written into the store {to} while it was being copied, so \
                          nothing was copied; copy again"
@@ -387,7 +475,7 @@ impl Endpoint for Copy {
             .input(content())
             .input(replace())
             .output("text/plain")
-            .action(
+            .action(declare_log(
                 ActionSpec::new(Verb::Sink)
                     .summary("copy one secret from another store into this one")
                     .requires("urn:cap:secret:read:*")
@@ -399,6 +487,7 @@ impl Endpoint for Copy {
                     .input(replace())
                     .group(InputGroup::exactly_one(["name", "content"]).pipe("content"))
                     .output("text/plain"),
-            )
+                self.logged,
+            ))
     }
 }
